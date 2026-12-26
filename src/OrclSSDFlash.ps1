@@ -1,0 +1,1540 @@
+#Requires -Version 5.1
+# OrclSSDFlash GUI. Long-running work runs in a background runspace and reports
+# back through a ConcurrentQueue that a DispatcherTimer drains on the UI thread.
+param(
+    # Render the window to a PNG instead of showing it (used for screenshots/tests).
+    [string]$RenderPreview,
+    # With -RenderPreview: select this disk number first so the layout preview is drawn.
+    [int]$PreviewDisk = -1
+)
+
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
+
+$AppVersion = '1.1.0'
+# The exe passes the engine source in $OrclModuleText (nothing is read from disk); when run as a
+# plain script during development the module file next to this script is used.
+$ModuleText = if (Get-Variable -Name OrclModuleText -ValueOnly -ErrorAction SilentlyContinue) { $OrclModuleText }
+else { [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'FlashEngine.psm1')) }
+$ImportEngine = 'param($Text) New-Module -Name FlashEngine -ScriptBlock ([scriptblock]::Create($Text)) | Import-Module -Force -Global'
+& ([scriptblock]::Create($ImportEngine)) $ModuleText
+
+if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
+    if (-not $PSCommandPath) {
+        [Windows.MessageBox]::Show('OrclSSDFlash needs administrator rights to write to disks.', 'OrclSSDFlash', 'OK', 'Warning') | Out-Null
+        return
+    }
+    try {
+        Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden', '-File', "`"$PSCommandPath`"")
+    }
+    catch {
+        [Windows.MessageBox]::Show('OrclSSDFlash needs administrator rights to write to disks.', 'OrclSSDFlash', 'OK', 'Warning') | Out-Null
+    }
+    return
+}
+
+[xml]$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="OrclSSDFlash" Width="1000" Height="1040" MinWidth="840" MinHeight="680"
+        WindowStartupLocation="CenterScreen" Background="#F3F4F6"
+        FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
+  <Window.Resources>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#E5E7EB"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="8"/>
+      <Setter Property="Padding" Value="14,12"/>
+      <Setter Property="Margin" Value="0,0,0,10"/>
+    </Style>
+    <Style x:Key="StepNum" TargetType="Border">
+      <Setter Property="Width" Value="24"/>
+      <Setter Property="Height" Value="24"/>
+      <Setter Property="CornerRadius" Value="12"/>
+      <Setter Property="Background" Value="#2563EB"/>
+      <Setter Property="Margin" Value="0,0,10,0"/>
+    </Style>
+    <Style x:Key="StepTitle" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="15"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Foreground" Value="#111827"/>
+    </Style>
+    <Style x:Key="Hint" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#6B7280"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+    <Style TargetType="Button">
+      <Setter Property="Padding" Value="12,5"/>
+      <Setter Property="MinWidth" Value="88"/>
+      <Setter Property="Margin" Value="6,0,0,0"/>
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="Padding" Value="4,3"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style TargetType="CheckBox">
+      <Setter Property="Margin" Value="0,4,22,4"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="Primary" TargetType="Button">
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="Background" Value="#DC2626"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Padding" Value="22,8"/>
+      <Setter Property="Margin" Value="8,0,0,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="#B91C1C"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="bd" Property="Background" Value="#D1D5DB"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="Link" TargetType="Button">
+      <Setter Property="Foreground" Value="#93C5FD"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Margin" Value="16,0,0,0"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <TextBlock Text="{TemplateBinding Content}" TextDecorations="Underline" Foreground="{TemplateBinding Foreground}"/>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
+
+  <DockPanel>
+    <Border DockPanel.Dock="Top" Background="#111827" Padding="20,14">
+      <DockPanel>
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+          <Button x:Name="GetImage" Style="{StaticResource Link}" Content="Find / download recovery image"/>
+          <Button x:Name="OpenLogs" Style="{StaticResource Link}" Content="Logs"/>
+          <Button x:Name="Help" Style="{StaticResource Link}" Content="Help"/>
+        </StackPanel>
+        <StackPanel>
+          <TextBlock x:Name="AppTitle" Text="OrclSSDFlash" Foreground="White" FontSize="20" FontWeight="Bold"/>
+          <TextBlock Text="Install a Surface Laptop recovery image directly onto an M.2 NVMe SSD." Foreground="#9CA3AF"/>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+
+    <Border DockPanel.Dock="Bottom" Background="White" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0" Padding="18,12">
+      <Grid>
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+        <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
+          <DockPanel>
+            <TextBlock x:Name="Elapsed" DockPanel.Dock="Right" Foreground="#6B7280"/>
+            <TextBlock x:Name="Status" Text="Ready." FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+          </DockPanel>
+          <ProgressBar x:Name="Progress" Height="10" Margin="0,6,0,0" Minimum="0" Maximum="100" Foreground="#2563EB"/>
+        </StackPanel>
+        <StackPanel Grid.Column="1" Orientation="Horizontal">
+          <Button x:Name="Cancel" Content="Cancel" IsEnabled="False"/>
+          <Button x:Name="Flash" Style="{StaticResource Primary}" Content="Erase and Flash SSD" IsEnabled="False"/>
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <Grid Margin="18,14,18,4">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="*" MinHeight="120"/>
+      </Grid.RowDefinitions>
+
+      <!-- Step 1: image -->
+      <Border Style="{StaticResource Card}">
+        <StackPanel>
+          <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+            <Border Style="{StaticResource StepNum}"><TextBlock Text="1" Foreground="White" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+            <TextBlock Style="{StaticResource StepTitle}" Text="Recovery image"/>
+          </StackPanel>
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="90"/>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <TextBlock Text="Device" VerticalAlignment="Center" Margin="0,0,0,8"/>
+            <ComboBox x:Name="DeviceProfile" Grid.Column="1" Width="360" HorizontalAlignment="Left" SelectedIndex="0" Margin="0,0,0,8">
+              <ComboBoxItem Tag="arm64" Content="Surface Laptop 7 (Snapdragon X, ARM64)"/>
+              <ComboBoxItem Tag="" Content="Other Surface model (no architecture check)"/>
+            </ComboBox>
+
+            <TextBlock Grid.Row="1" Text="Image" VerticalAlignment="Center"/>
+            <TextBox x:Name="ImagePath" Grid.Row="1" Grid.Column="1" ToolTip="Surface recovery .zip, its extracted folder, or install.wim / .swm / .esd"/>
+            <StackPanel Grid.Row="1" Grid.Column="2" Grid.ColumnSpan="2" Orientation="Horizontal">
+              <Button x:Name="FindImage" Content="Find / Download..." FontWeight="SemiBold"/>
+              <Button x:Name="BrowseFile" Content="Browse..."/>
+              <Button x:Name="BrowseFolder" Content="Folder..."/>
+            </StackPanel>
+
+            <TextBlock Grid.Row="2" Text="Work folder" VerticalAlignment="Center" Margin="0,8,0,0"/>
+            <TextBox x:Name="WorkDir" Grid.Row="2" Grid.Column="1" Margin="0,8,0,0" ToolTip="Where the ZIP is extracted. Needs about 20 GB free. Avoid OneDrive folders."/>
+            <Button x:Name="BrowseWork" Grid.Row="2" Grid.Column="2" Content="Change..." Margin="6,8,0,0" HorizontalAlignment="Left"/>
+            <TextBlock x:Name="WorkFree" Grid.Row="2" Grid.Column="3" Style="{StaticResource Hint}" VerticalAlignment="Center" Margin="10,8,0,0"/>
+
+            <TextBlock Grid.Row="3" Text="Edition" VerticalAlignment="Center" Margin="0,8,0,0"/>
+            <DockPanel Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="3" Margin="0,8,0,0">
+              <Button x:Name="Prepare" DockPanel.Dock="Right" Content="Load image" IsEnabled="False"/>
+              <ComboBox x:Name="Editions" Width="360" DisplayMemberPath="Label" IsEnabled="False"/>
+              <TextBlock x:Name="ImageInfo" Style="{StaticResource Hint}" VerticalAlignment="Center" Margin="10,0,0,0"
+                         Text="Pick an image, then click Load image."/>
+            </DockPanel>
+          </Grid>
+        </StackPanel>
+      </Border>
+
+      <!-- Step 2: disk -->
+      <Border Grid.Row="1" Style="{StaticResource Card}">
+        <StackPanel>
+          <DockPanel Margin="0,0,0,10">
+            <Button x:Name="Refresh" DockPanel.Dock="Right" Content="Refresh"/>
+            <WrapPanel x:Name="LayoutLegend" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="0,0,12,0"/>
+            <StackPanel Orientation="Horizontal">
+              <Border Style="{StaticResource StepNum}"><TextBlock Text="2" Foreground="White" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+              <TextBlock Style="{StaticResource StepTitle}" Text="Target SSD"/>
+            </StackPanel>
+          </DockPanel>
+          <ScrollViewer MaxHeight="250" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel x:Name="DiskRows"/>
+          </ScrollViewer>
+          <StackPanel x:Name="AfterHost" Margin="0,4,0,0"/>
+          <TextBlock x:Name="DiskHint" Style="{StaticResource Hint}" Margin="0,4,0,0"
+                     Text="Click the SSD to flash (M.2 2230 NVMe in a USB enclosure or spare slot). Updates when drives are plugged in. Windows disks are locked." TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+        </StackPanel>
+      </Border>
+      <!-- Step 3: options and confirmation -->
+      <Border Grid.Row="2" Style="{StaticResource Card}">
+        <StackPanel>
+          <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+            <Border Style="{StaticResource StepNum}"><TextBlock Text="3" Foreground="White" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+            <TextBlock Style="{StaticResource StepTitle}" Text="Options and confirm"/>
+          </StackPanel>
+          <WrapPanel>
+            <CheckBox x:Name="TakeOffline" Content="Take SSD offline when done (safe to unplug)" IsChecked="True"/>
+            <CheckBox x:Name="Verify" Content="Verify files while applying (slower)"/>
+            <CheckBox x:Name="CleanupOnExit" Content="Delete extracted files when closing" IsChecked="True"/>
+          </WrapPanel>
+          <Expander Header="Advanced" Margin="0,4,0,0">
+            <StackPanel Margin="18,6,0,0">
+              <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                <TextBlock Text="Recovery (WinRE) partition size, MB:" VerticalAlignment="Center"/>
+                <TextBox x:Name="RecoverySize" Width="70" Text="1024" Margin="8,0,0,0"/>
+                <TextBlock Style="{StaticResource Hint}" Text="600 - 16384" VerticalAlignment="Center" Margin="8,0,0,0"/>
+              </StackPanel>
+              <CheckBox x:Name="BootEx" Content="Use 2023-signed boot manager (only if the Surface has the Secure Boot 2023 CA / revocation updates applied)"/>
+              <CheckBox x:Name="ShowVirtual" Content="List virtual disks (VHD/VHDX) - for testing"/>
+            </StackPanel>
+          </Expander>
+          <Border Background="#FEF2F2" BorderBrush="#FECACA" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,8,0,0">
+            <DockPanel>
+              <TextBox x:Name="Confirm" DockPanel.Dock="Right" Width="110" FontWeight="SemiBold"/>
+              <TextBlock DockPanel.Dock="Right" Text="Type ERASE to confirm:" VerticalAlignment="Center" Margin="12,0,8,0"/>
+              <TextBlock x:Name="ConfirmTarget" Foreground="#991B1B" TextWrapping="Wrap" VerticalAlignment="Center"
+                         Text="Select a target SSD. Everything on it will be erased."/>
+            </DockPanel>
+          </Border>
+        </StackPanel>
+      </Border>
+
+      <!-- Live PowerShell console -->
+      <Border Grid.Row="3" Background="#012456" BorderBrush="#0B2E6B" BorderThickness="1" CornerRadius="8">
+        <DockPanel>
+          <Border DockPanel.Dock="Top" Background="#0B1F44" CornerRadius="7,7,0,0" Padding="12,5">
+            <DockPanel>
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                <CheckBox x:Name="AutoScroll" Content="Auto-scroll" IsChecked="True" Foreground="#CBD5E1" Margin="0,0,10,0"/>
+                <Button x:Name="ClearLog" Content="Clear" MinWidth="0" Padding="8,1"/>
+                <Button x:Name="CopyLog" Content="Copy" MinWidth="0" Padding="8,1"/>
+              </StackPanel>
+              <TextBlock Text="PowerShell - live activity" Foreground="#E5E7EB" FontWeight="SemiBold" VerticalAlignment="Center"/>
+            </DockPanel>
+          </Border>
+          <RichTextBox x:Name="Log" IsReadOnly="True" Background="#012456" Foreground="#EEEDF0" BorderThickness="0"
+                       FontFamily="Cascadia Mono, Consolas" FontSize="12" Padding="6,4"
+                       VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <FlowDocument PagePadding="0"/>
+          </RichTextBox>
+        </DockPanel>
+      </Border>
+    </Grid>
+  </DockPanel>
+</Window>
+'@
+
+[xml]$finderXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Find recovery image" Width="900" Height="820" MinWidth="760" MinHeight="640"
+        WindowStartupLocation="CenterOwner" Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" ShowInTaskbar="False">
+  <Window.Resources>
+    <Style TargetType="Button">
+      <Setter Property="Padding" Value="12,5"/>
+      <Setter Property="MinWidth" Value="80"/>
+      <Setter Property="Margin" Value="6,0,0,0"/>
+    </Style>
+  </Window.Resources>
+  <DockPanel Margin="16">
+    <Border DockPanel.Dock="Top" Background="White" BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="8" Padding="14,12" Margin="0,0,0,10">
+      <StackPanel>
+        <DockPanel>
+          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+            <Button x:Name="MsShow" Content="Show Microsoft window" IsEnabled="False"/>
+            <Button x:Name="MsForget" Content="Forget sign-in"/>
+          </StackPanel>
+          <TextBlock Text="Search Microsoft servers" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/>
+        </DockPanel>
+        <TextBlock Foreground="#6B7280" TextWrapping="Wrap" Margin="0,4,0,10"
+                   Text="Microsoft only releases recovery images to a signed-in Microsoft account for a valid serial number. Sign in on Microsoft's own page in the window that opens - OrclSSDFlash never sees your password. The sign-in is remembered for the next SSD."/>
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="100"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+          </Grid.RowDefinitions>
+          <TextBlock Text="Account" VerticalAlignment="Center"/>
+          <StackPanel Grid.Column="1" Grid.ColumnSpan="2" Orientation="Horizontal">
+            <Button x:Name="MsConnect" Content="Sign in to Microsoft" FontWeight="SemiBold" Margin="0"/>
+            <Ellipse x:Name="MsDot" Width="10" Height="10" Fill="#9CA3AF" Margin="14,0,6,0" VerticalAlignment="Center"/>
+            <TextBlock x:Name="MsStatus" Text="Not connected" VerticalAlignment="Center"/>
+          </StackPanel>
+
+          <TextBlock Grid.Row="1" Text="Product" VerticalAlignment="Center" Margin="0,8,0,0"/>
+          <ComboBox x:Name="MsProduct" Grid.Row="1" Grid.Column="1" Margin="0,8,0,0" DisplayMemberPath="text" IsEnabled="False"/>
+
+          <TextBlock Grid.Row="2" Text="Serial number" VerticalAlignment="Center" Margin="0,8,0,0"/>
+          <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" Margin="0,8,0,0">
+            <TextBox x:Name="Serial" Width="190" CharacterCasing="Upper" FontFamily="Consolas" FontSize="14" Padding="4,3" MaxLength="20"/>
+            <Button x:Name="MsSearch" Content="Search" FontWeight="SemiBold" IsEnabled="False" Margin="8,0,0,0"/>
+            <TextBlock x:Name="SerialHelp" Text="Where is the serial?" Foreground="#2563EB" TextDecorations="Underline" Cursor="Hand"
+                       VerticalAlignment="Center" Margin="14,0,0,0"/>
+          </StackPanel>
+        </Grid>
+        <TextBlock x:Name="MsMessage" TextWrapping="Wrap" Margin="100,8,0,0" Foreground="#991B1B" Visibility="Collapsed"/>
+        <ListView x:Name="MsResults" Height="96" Margin="100,8,0,0" SelectionMode="Single">
+          <ListView.View>
+            <GridView>
+              <GridViewColumn Header="Download" Width="300" DisplayMemberBinding="{Binding text}"/>
+              <GridViewColumn Header="Details" Width="340" DisplayMemberBinding="{Binding context}"/>
+            </GridView>
+          </ListView.View>
+        </ListView>
+        <DockPanel Margin="100,8,0,0">
+          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+            <Button x:Name="MsDownload" Content="Download selected" FontWeight="SemiBold" IsEnabled="False"/>
+            <Button x:Name="MsCancelDownload" Content="Cancel download" Visibility="Collapsed"/>
+          </StackPanel>
+          <StackPanel VerticalAlignment="Center">
+            <TextBlock x:Name="MsProgressText" Foreground="#6B7280" TextTrimming="CharacterEllipsis"/>
+            <ProgressBar x:Name="MsProgress" Height="6" Margin="0,3,0,0" Maximum="100" Visibility="Collapsed"/>
+          </StackPanel>
+        </DockPanel>
+      </StackPanel>
+    </Border>
+    <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
+      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+        <Button x:Name="UseSelected" Content="Use selected image" FontWeight="SemiBold" IsEnabled="False"/>
+        <Button x:Name="CloseFinder" Content="Close" IsCancel="True"/>
+      </StackPanel>
+      <StackPanel Orientation="Horizontal">
+        <Button x:Name="Rescan" Content="Rescan" Margin="0"/>
+        <Button x:Name="AddFolder" Content="Search a folder..."/>
+      </StackPanel>
+    </DockPanel>
+    <Border Background="White" BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="8" Padding="14,12">
+      <DockPanel>
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+          <TextBlock x:Name="ScanStatus" DockPanel.Dock="Right" Foreground="#6B7280" VerticalAlignment="Center"/>
+          <TextBlock Text="Recovery images on this PC" FontSize="15" FontWeight="SemiBold"/>
+        </DockPanel>
+        <ProgressBar x:Name="ScanProgress" DockPanel.Dock="Top" Height="3" IsIndeterminate="True" Margin="0,0,0,6" Visibility="Collapsed"/>
+        <ListView x:Name="Results" SelectionMode="Single">
+          <ListView.ItemContainerStyle>
+            <Style TargetType="ListViewItem">
+              <Setter Property="Padding" Value="2,3"/>
+              <Setter Property="ToolTip" Value="{Binding Path}"/>
+              <Style.Triggers>
+                <DataTrigger Binding="{Binding Usable}" Value="False">
+                  <Setter Property="Foreground" Value="#9CA3AF"/>
+                </DataTrigger>
+              </Style.Triggers>
+            </Style>
+          </ListView.ItemContainerStyle>
+          <ListView.View>
+            <GridView>
+              <GridViewColumn Header="Match" Width="95" DisplayMemberBinding="{Binding MatchText}"/>
+              <GridViewColumn Header="Name" Width="250" DisplayMemberBinding="{Binding Name}"/>
+              <GridViewColumn Header="Model" Width="120" DisplayMemberBinding="{Binding Model}"/>
+              <GridViewColumn Header="Arch" Width="55" DisplayMemberBinding="{Binding Architecture}"/>
+              <GridViewColumn Header="Build" Width="55" DisplayMemberBinding="{Binding Build}"/>
+              <GridViewColumn Header="Size" Width="65" DisplayMemberBinding="{Binding SizeText}"/>
+              <GridViewColumn Header="Details" Width="230" DisplayMemberBinding="{Binding Note}"/>
+            </GridView>
+          </ListView.View>
+        </ListView>
+      </DockPanel>
+    </Border>
+  </DockPanel>
+</Window>
+'@
+
+$window = [Windows.Markup.XamlReader]::Load((New-Object Xml.XmlNodeReader $xaml))
+$ui = @{}
+foreach ($node in $xaml.SelectNodes('//*[@*[local-name()="Name"]]')) {
+    $name = $node.GetAttribute('Name', 'http://schemas.microsoft.com/winfx/2006/xaml')
+    if ($name) { $ui[$name] = $window.FindName($name) }
+}
+$window.Dispatcher.Add_UnhandledException({
+        param($s, $e)
+        $e.Handled = $true
+        Write-UiLogFile "UNHANDLED: $($e.Exception)"
+        try { Add-Log "Internal error: $($e.Exception.Message)" 'error' } catch { }
+    })
+$ui.AppTitle.Text = "OrclSSDFlash $AppVersion"
+if ([Windows.SystemParameters]::WorkArea.Height -lt $window.Height + 20) { $window.WindowState = 'Maximized' }
+
+$script:Queue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
+$script:Sync = [hashtable]::Synchronized(@{ Cancel = $false })
+$script:Worker = $null
+$script:Busy = $false
+$script:Mode = $null
+$script:Prepared = $null
+$script:PreparedFor = $null
+$script:PreparingFor = $null
+$script:PendingImage = $null
+$script:StartedAt = $null
+$script:CloseWhenDone = $false
+$script:LogFile = New-OrclLogFilePath
+$script:DiskRefreshPending = $false
+Set-OrclHost -LogFile $script:LogFile
+
+#region Helpers
+
+function New-Brush {
+    param([string]$Hex)
+    $b = (New-Object Windows.Media.BrushConverter).ConvertFromString($Hex)
+    $b.Freeze()
+    $b
+}
+
+$script:ConsoleBrush = @{
+    time = New-Brush '#7F8FA6'; log = New-Brush '#EEEDF0'; cmd = New-Brush '#F9F1A5'; status = New-Brush '#61D6D6'
+    warn = New-Brush '#F9C74F'; error = New-Brush '#FF8A80'; progress = New-Brush '#9CDCFE'
+}
+$script:ProgressRun = $null
+$script:ProgressLabel = $null
+
+# Appends one colored line to the console pane and returns the text Run.
+function Add-ConsoleLine {
+    param([string]$Text, [string]$Kind = 'log')
+    $prefix = switch ($Kind) { 'cmd' { 'PS> ' } 'status' { '==> ' } 'warn' { 'WARNING: ' } 'error' { 'ERROR: ' } default { '' } }
+    $brush = $script:ConsoleBrush[$Kind]
+    if (-not $brush) { $brush = $script:ConsoleBrush.log }
+    $para = New-Object Windows.Documents.Paragraph
+    $para.Margin = New-Object Windows.Thickness 0
+    $time = New-Object Windows.Documents.Run ('{0:HH:mm:ss} ' -f (Get-Date))
+    $time.Foreground = $script:ConsoleBrush.time
+    $run = New-Object Windows.Documents.Run ($prefix + $Text)
+    $run.Foreground = $brush
+    if ($Kind -in 'cmd', 'status', 'error') { $run.FontWeight = 'SemiBold' }
+    $para.Inlines.Add($time)
+    $para.Inlines.Add($run)
+    $blocks = $ui.Log.Document.Blocks
+    $blocks.Add($para)
+    while ($blocks.Count -gt 4000) { [void]$blocks.Remove($blocks.FirstBlock) }
+    if ($ui.AutoScroll.IsChecked) { $ui.Log.ScrollToEnd() }
+    $script:ProgressRun = $null
+    $run
+}
+
+function Add-Log {
+    param([string]$Text, [string]$Kind = 'log')
+    [void](Add-ConsoleLine $Text $Kind)
+}
+
+# Draws a DISM-style progress bar that redraws in place while the same task runs.
+function Set-ConsoleProgress {
+    param([string]$Label, [double]$Percent)
+    $filled = [int][math]::Floor([math]::Max(0, [math]::Min(100, $Percent)) / 2.5)
+    $bar = '[{0}{1}] {2,5:N1}%  {3}' -f ('=' * $filled), (' ' * (40 - $filled)), $Percent, $Label
+    if ($script:ProgressRun -and $script:ProgressLabel -eq $Label) {
+        $script:ProgressRun.Text = $bar
+        if ($ui.AutoScroll.IsChecked) { $ui.Log.ScrollToEnd() }
+        return
+    }
+    $run = Add-ConsoleLine $bar 'progress'
+    $script:ProgressRun = $run
+    $script:ProgressLabel = $Label
+}
+
+function Get-ConsoleText {
+    (New-Object Windows.Documents.TextRange $ui.Log.Document.ContentStart, $ui.Log.Document.ContentEnd).Text
+}
+
+function Write-UiLogFile {
+    param([string]$Text)
+    try { [IO.File]::AppendAllText($script:LogFile, ('[{0:HH:mm:ss}] UI     {1}' -f (Get-Date), $Text) + [Environment]::NewLine) } catch { }
+}
+
+function Show-Message {
+    param([string]$Text, [string]$Icon = 'Information', [string]$Buttons = 'OK')
+    [Windows.MessageBox]::Show($window, $Text, 'OrclSSDFlash', $Buttons, $Icon)
+}
+
+function Get-RecoverySize {
+    $v = 0
+    if ([int]::TryParse($ui.RecoverySize.Text.Trim(), [ref]$v) -and $v -ge 600 -and $v -le 16384) { return $v }
+    $null
+}
+
+function Get-ProtectedPaths {
+    @($ui.ImagePath.Text.Trim(), $ui.WorkDir.Text.Trim(), $env:TEMP) | Where-Object { $_ }
+}
+
+function Update-WorkFree {
+    $ui.WorkFree.Text = ''
+    try {
+        $root = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($ui.WorkDir.Text.Trim()))
+        $free = (New-Object IO.DriveInfo $root).AvailableFreeSpace
+        $ui.WorkFree.Text = '{0:N0} GB free' -f ($free / 1GB)
+        $ui.WorkFree.Foreground = if ($free -lt 20GB) { New-Brush '#DC2626' } else { New-Brush '#6B7280' }
+    }
+    catch { }
+}
+
+function Update-Ui {
+    $busy = $script:Busy
+    foreach ($c in 'ImagePath', 'FindImage', 'GetImage', 'BrowseFile', 'BrowseFolder', 'WorkDir', 'BrowseWork', 'Refresh', 'DiskRows',
+        'TakeOffline', 'Verify', 'CleanupOnExit', 'RecoverySize', 'BootEx', 'ShowVirtual', 'Confirm') {
+        $ui[$c].IsEnabled = -not $busy
+    }
+    $ui.Editions.IsEnabled = (-not $busy) -and $script:Prepared -and $ui.Editions.Items.Count -gt 1
+    $ui.Prepare.IsEnabled = (-not $busy) -and [bool]$ui.ImagePath.Text.Trim()
+    $ui.Cancel.IsEnabled = $busy
+
+    $disk = $script:SelectedDisk
+    if ($disk -and $disk.Eligible) {
+        $ui.ConfirmTarget.Text = 'Disk {0} - {1} ({2}, {3}) will be completely erased.' -f $disk.Number, $disk.FriendlyName, $disk.SizeText, $disk.BusType
+    }
+    elseif ($disk) { $ui.ConfirmTarget.Text = "Disk $($disk.Number) cannot be used: $($disk.Status)." }
+    else { $ui.ConfirmTarget.Text = 'Select a target SSD. Everything on it will be erased.' }
+
+    $ui.DeviceProfile.IsEnabled = -not $busy
+    $ready = (-not $busy) -and $script:Prepared -and $ui.Editions.SelectedItem -and (Test-ArchMatch) -and $disk -and $disk.Eligible -and
+        ($ui.Confirm.Text.Trim() -ceq 'ERASE') -and ($null -ne (Get-RecoverySize))
+    $ui.Flash.IsEnabled = [bool]$ready
+}
+
+function Update-Disks {
+    if ($script:Busy) { return }
+    $keep = if ($script:SelectedDisk) { $script:SelectedDisk.Fingerprint } else { $null }
+    Add-Log 'Get-Disk | Sort-Object Number' 'cmd'
+    try {
+        $disks = @(Get-OrclDiskCandidate -ProtectedPaths (Get-ProtectedPaths) -AllowVirtual:([bool]$ui.ShowVirtual.IsChecked))
+    }
+    catch {
+        Add-Log "Could not list disks: $($_.Exception.Message)" 'error'
+        return
+    }
+    foreach ($d in $disks) {
+        Add-Log ('  Disk {0,-2} {1,-34} {2,9} {3,-8} {4}' -f $d.Number, $d.FriendlyName, $d.SizeText, $d.BusType, $d.Status)
+    }
+    $script:DiskList = $disks
+    # Never auto-select a disk: the user must pick the one to erase explicitly.
+    $script:SelectedDisk = $null
+    if ($keep) { $script:SelectedDisk = $disks | Where-Object { $_.Fingerprint -eq $keep -and $_.Eligible } | Select-Object -First 1 }
+    Update-DiskRows
+    Update-Ui
+}
+function Reset-Prepared {
+    $script:Prepared = $null
+    $script:PreparedFor = $null
+    $ui.Editions.ItemsSource = $null
+    $ui.ImageInfo.Text = 'Click Load image to read the image.'
+    Update-Ui
+}
+
+function Get-RequiredArch {
+    $item = $ui.DeviceProfile.SelectedItem
+    if ($item) { [string]$item.Tag } else { '' }
+}
+
+# $true when the selected edition matches the chosen device's CPU architecture.
+function Test-ArchMatch {
+    $img = $ui.Editions.SelectedItem
+    $need = Get-RequiredArch
+    if (-not $img -or -not $need) { return $true }
+    $img.Architecture -eq $need
+}
+
+function Show-ImageInfo {
+    $img = $ui.Editions.SelectedItem
+    if (-not $img) { return }
+    $arch = switch ($img.Architecture) { 'arm64' { 'ARM64 (Snapdragon)' } 'x64' { 'x64 (Intel/AMD)' } default { $img.Architecture } }
+    $lang = if ($img.Languages) { ($img.Languages -join ', ') } else { '' }
+    if (Test-ArchMatch) {
+        $ui.ImageInfo.Text = '{0} - {1:N1} GB - {2}' -f $arch, ($img.SizeBytes / 1GB), $lang
+        $ui.ImageInfo.Foreground = New-Brush '#6B7280'
+    }
+    else {
+        $ui.ImageInfo.Text = "This is an $arch image. $($ui.DeviceProfile.SelectedItem.Content) needs $(Get-RequiredArch). Download the recovery image for that model."
+        $ui.ImageInfo.Foreground = New-Brush '#DC2626'
+    }
+}
+
+function Start-Worker {
+    param([string]$Mode, [hashtable]$Params)
+    $script:Sync.Cancel = $false
+    $script:Busy = $true
+    $script:Mode = $Mode
+    $script:StartedAt = Get-Date
+    $ui.Progress.IsIndeterminate = $false
+    $ui.Progress.Value = 0
+    Update-Ui
+
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.ApartmentState = 'MTA'
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript({
+            param($ModuleText, $Queue, $Sync, $LogFile, $Mode, $Params)
+            $result = $null
+            $failed = $null
+            try {
+                New-Module -Name FlashEngine -ScriptBlock ([scriptblock]::Create($ModuleText)) | Import-Module -Force
+                Set-OrclHost -Sink $Queue -Control $Sync -LogFile $LogFile
+                switch ($Mode) {
+                    'prepare' { $result = Initialize-OrclImageSource @Params }
+                    'flash' { $result = Invoke-OrclFlash @Params }
+                }
+            }
+            catch {
+                $failed = $_.Exception.Message
+                if ($_.Exception -is [OperationCanceledException]) { $failed = 'Cancelled.' }
+                try { Write-OrclEvent error $failed } catch { $Queue.Enqueue([pscustomobject]@{ Kind = 'error'; Message = $failed; Percent = -1; Data = $null }) }
+            }
+            finally {
+                $Queue.Enqueue([pscustomobject]@{ Kind = 'done'; Message = $Mode; Percent = -1; Data = [pscustomobject]@{ Result = $result; Error = $failed } })
+            }
+        })
+    foreach ($a in @($ModuleText, $script:Queue, $script:Sync, $script:LogFile, $Mode, $Params)) { [void]$ps.AddArgument($a) }
+    $script:Worker = @{ PS = $ps; Runspace = $rs; Handle = $ps.BeginInvoke() }
+}
+
+function Complete-Worker {
+    param($Evt)
+    if ($script:Worker) {
+        try { $script:Worker.PS.EndInvoke($script:Worker.Handle) | Out-Null } catch { }
+        $script:Worker.PS.Dispose()
+        $script:Worker.Runspace.Dispose()
+        $script:Worker = $null
+    }
+    $script:Busy = $false
+    $outcome = $Evt.Data
+    $mode = $Evt.Message
+
+    if ($mode -eq 'prepare') {
+        if (-not $outcome.Error -and $outcome.Result) {
+            $script:Prepared = $outcome.Result
+            $script:PreparedFor = $script:PreparingFor
+            $ui.Editions.ItemsSource = @($script:Prepared.Images)
+            $ui.Editions.SelectedIndex = 0
+            Show-ImageInfo
+            $ui.Status.Text = 'Image loaded. Select the target SSD.'
+            $ui.Progress.Value = 100
+        }
+        else {
+            $ui.Status.Text = 'Could not load the image.'
+            $ui.Progress.Value = 0
+            if ($outcome.Error -ne 'Cancelled.') { Show-Message "Could not load the image:`n`n$($outcome.Error)" 'Error' | Out-Null }
+        }
+    }
+    elseif ($mode -eq 'flash') {
+        $ui.Confirm.Text = ''
+        if (-not $outcome.Error -and $outcome.Result) {
+            $r = $outcome.Result
+            $ui.Status.Text = "Done. Disk $($r.DiskNumber) is ready."
+            $unplug = if ($r.TakenOffline) { 'The SSD has been taken offline, so you can unplug it now.' } else { 'Use "Safely remove hardware" before unplugging the SSD.' }
+            $re = if ($r.RecoveryOk) { '' } else { "`n`nNote: Windows Recovery could not be registered. After setup, run 'reagentc /enable' as admin on the Surface." }
+            Show-Message ("The SSD is ready.`n`n{0}`n`nNext steps:`n1. Install the SSD in the Surface Laptop (power off, charger unplugged).`n2. Turn it on. Windows setup starts after a few minutes and may restart once or twice.`n3. If it does not boot, open Surface UEFI (hold Volume Up while pressing Power) and check that Secure Boot is enabled and the SSD is listed.{1}" -f $unplug, $re) | Out-Null
+        }
+        else {
+            $ui.Status.Text = if ($outcome.Error -eq 'Cancelled.') { 'Cancelled. The SSD is incomplete; flash it again before use.' } else { 'Flash failed. See the log.' }
+            if ($outcome.Error -ne 'Cancelled.') {
+                Show-Message "Flashing failed:`n`n$($outcome.Error)`n`nThe SSD is not usable yet. Fix the problem and flash again. Details are in the log." 'Error' | Out-Null
+            }
+        }
+        Update-Disks
+    }
+    $ui.Elapsed.Text = ''
+    Update-Ui
+    if ($script:CloseWhenDone) { $window.Close(); return }
+    if ($script:PendingImage) {
+        $ui.ImagePath.Text = $script:PendingImage
+        $script:PendingImage = $null
+        if ($mode -eq 'flash') { Start-Prepare -NoPrompt }
+    }
+}
+
+function Invoke-QueuePump {
+    $evt = $null
+    $count = 0
+    while ($count -lt 200 -and $script:Queue.TryDequeue([ref]$evt)) {
+        $count++
+        try {
+        switch ($evt.Kind) {
+            'progress' {
+                if ($evt.Percent -ge 0) { $ui.Progress.Value = [math]::Min(100, $evt.Percent) }
+                $ui.Status.Text = '{0}  {1:N0}%' -f $evt.Message, [math]::Max(0, $evt.Percent)
+                if ($evt.Percent -gt 0) { Set-ConsoleProgress $evt.Message $evt.Percent }
+            }
+            'status' { $ui.Status.Text = $evt.Message; Add-Log $evt.Message 'status' }
+            'done' { Complete-Worker $evt }
+            'data' { Invoke-DataEvent $evt }
+            default { Add-Log $evt.Message $evt.Kind }
+        }
+        }
+        catch {
+            Write-UiLogFile "Event $($evt.Kind)/$($evt.Message) failed: $($_.Exception)"
+            try { Add-Log "Internal error handling $($evt.Kind) event: $($_.Exception.Message)" 'error' } catch { }
+        }
+    }
+    if ($script:Busy -and $script:StartedAt) {
+        $ui.Elapsed.Text = '{0:hh\:mm\:ss}' -f ((Get-Date) - $script:StartedAt)
+    }
+}
+
+#region Disk layout preview
+
+$script:RoleStyle = [ordered]@{
+    efi      = @('#0EA5E9', 'EFI System')
+    msr      = @('#9CA3AF', 'Reserved (MSR)')
+    windows  = @('#2563EB', 'Windows')
+    recovery = @('#8B5CF6', 'Recovery')
+    data     = @('#14B8A6', 'Data')
+    other    = @('#F59E0B', 'Other')
+    free     = @('#111827', 'Unallocated')
+}
+
+function Format-Size {
+    param([long]$Bytes)
+    if ($Bytes -ge 1TB) { '{0:N2} TB' -f ($Bytes / 1TB) }
+    elseif ($Bytes -ge 1GB) { '{0:N1} GB' -f ($Bytes / 1GB) }
+    else { '{0:N0} MB' -f ($Bytes / 1MB) }
+}
+
+function New-TextLine {
+    param([string]$Text, [double]$Size = 11.5, [string]$Weight = 'Normal', [string]$Color = '#111827')
+    $tb = New-Object Windows.Controls.TextBlock
+    $tb.Text = $Text
+    $tb.FontSize = $Size
+    $tb.FontWeight = $Weight
+    $tb.Foreground = New-Brush $Color
+    $tb.TextTrimming = 'CharacterEllipsis'
+    $tb
+}
+
+function New-LayoutLegend {
+    $ui.LayoutLegend.Children.Clear()
+    foreach ($k in 'efi', 'msr', 'windows', 'recovery', 'data', 'free') {
+        $sp = New-Object Windows.Controls.StackPanel
+        $sp.Orientation = 'Horizontal'
+        $sp.Margin = New-Object Windows.Thickness 10, 0, 0, 0
+        $sq = New-Object Windows.Shapes.Rectangle
+        $sq.Width = 10; $sq.Height = 10; $sq.Fill = New-Brush $script:RoleStyle[$k][0]
+        $sq.Margin = New-Object Windows.Thickness 0, 0, 4, 0
+        $sq.VerticalAlignment = 'Center'
+        [void]$sp.Children.Add($sq)
+        [void]$sp.Children.Add((New-TextLine $script:RoleStyle[$k][1] 11 'Normal' '#4B5563'))
+        [void]$ui.LayoutLegend.Children.Add($sp)
+    }
+}
+
+# One Disk Management style row: a disk header block followed by partitions drawn to scale
+# (small partitions get a minimum width so they stay readable).
+function New-LayoutRow {
+    param([string[]]$Header, [object[]]$Parts, [long]$DiskSize, [string]$Caption)
+    $row = New-Object Windows.Controls.Grid
+    $row.Height = 64
+    $row.Margin = New-Object Windows.Thickness 0, 0, 0, 8
+    $c0 = New-Object Windows.Controls.ColumnDefinition; $c0.Width = New-Object Windows.GridLength 136
+    $c1 = New-Object Windows.Controls.ColumnDefinition; $c1.Width = New-Object Windows.GridLength 1, ([Windows.GridUnitType]::Star)
+    $row.ColumnDefinitions.Add($c0); $row.ColumnDefinitions.Add($c1)
+
+    $head = New-Object Windows.Controls.Border
+    $head.Background = New-Brush '#F3F4F6'
+    $head.BorderBrush = New-Brush '#9CA3AF'
+    $head.BorderThickness = New-Object Windows.Thickness 1
+    $head.Padding = New-Object Windows.Thickness 7, 4, 4, 4
+    $hs = New-Object Windows.Controls.StackPanel
+    for ($i = 0; $i -lt $Header.Count; $i++) {
+        $w = if ($i -eq 0) { 'SemiBold' } else { 'Normal' }
+        $col = if ($i -eq 1) { '#2563EB' } else { '#111827' }
+        [void]$hs.Children.Add((New-TextLine $Header[$i] 11.5 $w $col))
+    }
+    $head.Child = $hs
+    [void]$row.Children.Add($head)
+
+    $bar = New-Object Windows.Controls.Grid
+    [Windows.Controls.Grid]::SetColumn($bar, 1)
+    $parts = @($Parts | Where-Object { $_ })
+    $total = [math]::Max([double]1, [double]$DiskSize)
+    $minShare = 0.095
+    $col = 0
+    foreach ($p in $parts) {
+        $share = [math]::Max($minShare, $p.Size / $total)
+        $cd = New-Object Windows.Controls.ColumnDefinition
+        $cd.Width = New-Object Windows.GridLength ($share * 1000), ([Windows.GridUnitType]::Star)
+        $bar.ColumnDefinitions.Add($cd)
+
+        $style = $script:RoleStyle[$p.Role]
+        if (-not $style) { $style = $script:RoleStyle.other }
+        $cell = New-Object Windows.Controls.Border
+        $cell.BorderBrush = New-Brush '#9CA3AF'
+        $cell.BorderThickness = New-Object Windows.Thickness 0, 1, 1, 1
+        $cell.Background = if ($p.Role -eq 'free') { New-Brush '#F3F4F6' } else { New-Brush '#FFFFFF' }
+        [Windows.Controls.Grid]::SetColumn($cell, $col)
+        $dock = New-Object Windows.Controls.DockPanel
+        $stripe = New-Object Windows.Shapes.Rectangle
+        $stripe.Height = 8
+        $stripe.Fill = New-Brush $style[0]
+        [Windows.Controls.DockPanel]::SetDock($stripe, 'Top')
+        [void]$dock.Children.Add($stripe)
+
+        if ($p.UsedBytes -gt 0 -and $p.Size -gt 0) {
+            $usage = New-Object Windows.Controls.Grid
+            $usage.Height = 4
+            $usage.Margin = New-Object Windows.Thickness 5, 0, 5, 4
+            $u1 = New-Object Windows.Controls.ColumnDefinition
+            $u1.Width = New-Object Windows.GridLength ([math]::Min(1.0, $p.UsedBytes / $p.Size)), ([Windows.GridUnitType]::Star)
+            $u2 = New-Object Windows.Controls.ColumnDefinition
+            $u2.Width = New-Object Windows.GridLength ([math]::Max(0.0, 1.0 - $p.UsedBytes / $p.Size)), ([Windows.GridUnitType]::Star)
+            $usage.ColumnDefinitions.Add($u1); $usage.ColumnDefinitions.Add($u2)
+            $usage.Background = New-Brush '#E5E7EB'
+            $fill = New-Object Windows.Shapes.Rectangle
+            $fill.Fill = New-Brush $style[0]
+            [void]$usage.Children.Add($fill)
+            [Windows.Controls.DockPanel]::SetDock($usage, 'Bottom')
+            [void]$dock.Children.Add($usage)
+        }
+
+        $text = New-Object Windows.Controls.StackPanel
+        $text.Margin = New-Object Windows.Thickness 5, 2, 4, 0
+        $title = $p.Name
+        if (-not $p.Label) {
+            switch ($p.Role) { 'efi' { $title = 'EFI' } 'msr' { $title = 'MSR' } 'recovery' { $title = 'Recovery' } }
+        }
+        if ($p.Letter) { $title = "$title ($($p.Letter))" }
+        [void]$text.Children.Add((New-TextLine $title 11 'SemiBold'))
+        $line2 = Format-Size $p.Size
+        if ($p.FileSystem) { $line2 += " $($p.FileSystem)" }
+        [void]$text.Children.Add((New-TextLine $line2 11))
+        $line3 = if ($p.Role -eq 'free') { 'Unallocated' }
+        elseif ($p.UsedBytes -gt 0) { '{0} used' -f (Format-Size $p.UsedBytes) }
+        else { $p.Notes }
+        if ($line3) { [void]$text.Children.Add((New-TextLine $line3 10 'Normal' '#6B7280')) }
+        [void]$dock.Children.Add($text)
+        $cell.Child = $dock
+
+        $tip = @("$($p.Name)$(if ($p.Number) { "  (partition $($p.Number))" })", "Size: $(Format-Size $p.Size)  ($('{0:N0}' -f $p.Size) bytes)",
+            "Offset: $(Format-Size $p.Offset)")
+        if ($p.FileSystem) { $tip += "File system: $($p.FileSystem)" }
+        if ($p.Label) { $tip += "Label: $($p.Label)" }
+        if ($p.Letter) { $tip += "Drive letter: $($p.Letter)" }
+        if ($p.GptType) { $tip += "GPT type: {$($p.GptType)}" }
+        if ($p.Attributes) { $tip += "Attributes: $($p.Attributes)" }
+        if ($p.UsedBytes -gt 0) { $tip += "Used: $(Format-Size $p.UsedBytes)" }
+        if ($p.Notes) { $tip += $p.Notes }
+        $cell.ToolTip = $tip -join "`n"
+        [void]$bar.Children.Add($cell)
+        $col++
+    }
+    # Left edge of the first partition.
+    $edge = New-Object Windows.Controls.Border
+    $edge.BorderBrush = New-Brush '#9CA3AF'
+    $edge.BorderThickness = New-Object Windows.Thickness 1, 0, 0, 0
+    [Windows.Controls.Grid]::SetColumnSpan($edge, [math]::Max(1, $col))
+    [void]$bar.Children.Add($edge)
+    [void]$row.Children.Add($bar)
+
+    $wrap = New-Object Windows.Controls.StackPanel
+    [void]$wrap.Children.Add((New-TextLine $Caption 11 'SemiBold' '#374151'))
+    $row.Margin = New-Object Windows.Thickness 0, 2, 0, 8
+    [void]$wrap.Children.Add($row)
+    $wrap
+}
+
+$script:DiskList = @()
+$script:SelectedDisk = $null
+$script:DiskFrames = @{}
+
+# Draws every disk as a selectable Disk Management style row (current partitions).
+function Update-DiskRows {
+    $ui.DiskRows.Children.Clear()
+    $script:DiskFrames = @{}
+    foreach ($d in @($script:DiskList)) {
+        $state = if ($d.IsOffline) { 'Offline' } else { 'Online' }
+        $style = if ($d.PartitionStyle -eq 'RAW') { 'Not initialized' } else { "Basic $($d.PartitionStyle)" }
+        $parts = @()
+        try { $parts = @(Get-OrclCurrentLayout -DiskNumber $d.Number) } catch { }
+        $serial = if ($d.SerialNumber) { " | serial $($d.SerialNumber)" } else { '' }
+        $status = if ($d.Eligible) { $d.Status } else { "LOCKED - $($d.Status)" }
+        $caption = '{0} | {1}{2} | {3}' -f $d.FriendlyName, $d.BusType, $serial, $status
+        $row = New-LayoutRow -Header @("Disk $($d.Number)", "$style | $($d.SizeText)", $state) -Parts $parts -DiskSize $d.Size -Caption $caption
+
+        $frame = New-Object Windows.Controls.Border
+        $frame.BorderThickness = New-Object Windows.Thickness 2
+        $frame.CornerRadius = New-Object Windows.CornerRadius 6
+        $frame.Padding = New-Object Windows.Thickness 6, 4, 6, 0
+        $frame.Margin = New-Object Windows.Thickness 0, 0, 0, 6
+        $frame.Child = $row
+        $frame.Tag = $d
+        if ($d.Eligible) {
+            $frame.Cursor = [Windows.Input.Cursors]::Hand
+            $frame.ToolTip = "Click to flash this disk. Everything on it will be erased."
+            $frame.Add_MouseLeftButtonUp({ param($s, $e) if (-not $script:Busy) { Select-Disk $s.Tag } })
+        }
+        else {
+            $frame.Opacity = 0.5
+            $frame.ToolTip = "Locked: $($d.Status)"
+        }
+        $script:DiskFrames[$d.Fingerprint] = $frame
+        [void]$ui.DiskRows.Children.Add($frame)
+    }
+    if (-not @($script:DiskList).Count) {
+        [void]$ui.DiskRows.Children.Add((New-TextLine 'No disks found. Connect the SSD and click Refresh.' 12 'Normal' '#6B7280'))
+    }
+    Update-DiskSelectionStyle
+    Update-LayoutPreview
+}
+
+function Update-DiskSelectionStyle {
+    foreach ($fp in @($script:DiskFrames.Keys)) {
+        $f = $script:DiskFrames[$fp]
+        $sel = $script:SelectedDisk -and $script:SelectedDisk.Fingerprint -eq $fp
+        $f.BorderBrush = if ($sel) { New-Brush '#DC2626' } else { New-Brush '#00000000' }
+        $f.Background = if ($sel) { New-Brush '#FEF2F2' } else { New-Brush '#00000000' }
+    }
+}
+
+function Select-Disk {
+    param($Disk)
+    if (-not $Disk -or -not $Disk.Eligible) { return }
+    $script:SelectedDisk = $Disk
+    $ui.Confirm.Text = ''
+    Update-DiskSelectionStyle
+    Update-LayoutPreview
+    Update-Ui
+}
+
+# Shows the planned layout for the selected disk under the disk rows.
+function Update-LayoutPreview {
+    $ui.AfterHost.Children.Clear()
+    $disk = $script:SelectedDisk
+    if (-not $disk -or -not $disk.Eligible) { return }
+    $rec = Get-RecoverySize
+    if (-not $rec) { $rec = 1024 }
+    $img = $ui.Editions.SelectedItem
+    $imgBytes = if ($img) { [long]$img.SizeBytes } else { [long]0 }
+    $planned = @(Get-OrclPlannedLayout -DiskSize $disk.Size -RecoverySizeMB $rec -ImageBytes $imgBytes)
+    $what = if ($img) { '{0} ({1} image)' -f $img.Name, (Format-Size $img.SizeBytes) } else { 'load an image to see how much space Windows uses' }
+    $row = New-LayoutRow -Header @("Disk $($disk.Number)", "Basic GPT | $($disk.SizeText)", 'After flashing') -Parts $planned -DiskSize $disk.Size `
+        -Caption "AFTER FLASHING disk $($disk.Number) - $what (approximate sizes)"
+    $frame = New-Object Windows.Controls.Border
+    $frame.BorderThickness = New-Object Windows.Thickness 2
+    $frame.BorderBrush = New-Brush '#16A34A'
+    $frame.Background = New-Brush '#F0FDF4'
+    $frame.CornerRadius = New-Object Windows.CornerRadius 6
+    $frame.Padding = New-Object Windows.Thickness 6, 4, 6, 0
+    $frame.Child = $row
+    [void]$ui.AfterHost.Children.Add($frame)
+}
+#endregion
+
+#region Settings
+
+$script:SettingsPath = Join-Path (Get-OrclAppDataDir) 'settings.json'
+
+function Read-Settings {
+    $h = @{}
+    try {
+        $o = Get-Content -LiteralPath $script:SettingsPath -Raw -ErrorAction Stop | ConvertFrom-Json
+        foreach ($p in $o.PSObject.Properties) { $h[$p.Name] = $p.Value }
+    }
+    catch { }
+    $h
+}
+
+function Save-Settings {
+    try {
+        $script:Settings.WorkDir = $ui.WorkDir.Text.Trim()
+        $script:Settings.DeviceIndex = $ui.DeviceProfile.SelectedIndex
+        $script:Settings.RecoverySize = $ui.RecoverySize.Text.Trim()
+        $dir = Split-Path -Parent $script:SettingsPath
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $script:Settings | ConvertTo-Json | Set-Content -LiteralPath $script:SettingsPath -Encoding UTF8
+    }
+    catch { }
+}
+
+$script:Settings = Read-Settings
+
+#endregion
+
+#region Image finder and Microsoft download
+
+$script:MsSync = [hashtable]::Synchronized(@{ Cancel = $false; Commands = (New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]') })
+$script:MsWorker = $null
+$script:MsState = $null
+$script:MsDownloading = $false
+$script:MsStatusText = 'Not connected'
+$script:MsStatusColor = '#9CA3AF'
+$script:MsProductKey = ''
+$script:Finder = $null
+$script:ScanWorker = $null
+$script:LocalImages = @()
+$script:AutoPickOnScan = $false
+$script:MergeScan = $false
+
+function Start-Background {
+    param([string]$Script, [object[]]$Arguments)
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.ApartmentState = 'MTA'
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    [void]$ps.AddScript($Script)
+    foreach ($a in $Arguments) { [void]$ps.AddArgument($a) }
+    @{ PS = $ps; Runspace = $rs; Handle = $ps.BeginInvoke() }
+}
+
+function Stop-Background {
+    param($Job)
+    if (-not $Job) { return }
+    if (-not $Job.Handle.IsCompleted) { [void]$Job.Handle.AsyncWaitHandle.WaitOne(2000) }
+    if (-not $Job.Handle.IsCompleted) { try { [void]$Job.PS.BeginStop($null, $null) } catch { }; return }
+    try { $Job.PS.EndInvoke($Job.Handle) | Out-Null } catch { }
+    $Job.PS.Dispose()
+    $Job.Runspace.Dispose()
+}
+
+function Set-MsStatus {
+    param([string]$Text, [string]$Color)
+    $script:MsStatusText = $Text
+    $script:MsStatusColor = $Color
+    Update-FinderUi
+}
+
+function Update-FinderUi {
+    if (-not $script:Finder) { return }
+    $f = $script:Finder.ui
+    $connected = [bool]$script:MsWorker
+    $ready = $connected -and $script:MsState -and $script:MsState.Phase -eq 'ready'
+    $f.MsStatus.Text = $script:MsStatusText
+    $f.MsDot.Fill = New-Brush $script:MsStatusColor
+    $f.MsConnect.IsEnabled = -not $connected
+    $f.MsShow.IsEnabled = $connected
+    $f.MsProduct.IsEnabled = $ready -and $f.MsProduct.Items.Count -gt 0 -and -not $script:MsDownloading
+    $serialOk = $f.Serial.Text.Trim() -match '^[A-Za-z0-9]{8,20}$'
+    $f.MsSearch.IsEnabled = $ready -and $f.MsProduct.SelectedItem -and $serialOk -and -not $script:MsDownloading
+    $f.MsDownload.IsEnabled = $connected -and $f.MsResults.SelectedItem -and -not $script:MsDownloading
+    $f.MsCancelDownload.Visibility = if ($script:MsDownloading) { 'Visible' } else { 'Collapsed' }
+    $f.ScanProgress.Visibility = if ($script:ScanWorker) { 'Visible' } else { 'Collapsed' }
+    $f.ScanStatus.Text = if ($script:ScanWorker) { 'Searching drives...' } else { '{0} found' -f @($script:LocalImages).Count }
+    $sel = $f.Results.SelectedItem
+    $f.UseSelected.IsEnabled = [bool]($sel -and $sel.Usable) -and -not $script:Busy
+}
+
+function Show-MsMessage {
+    param([string]$Text, [string]$Color = '#991B1B')
+    if (-not $script:Finder) { return }
+    $m = $script:Finder.ui.MsMessage
+    if ($Text) { $m.Text = $Text; $m.Foreground = New-Brush $Color; $m.Visibility = 'Visible' } else { $m.Visibility = 'Collapsed' }
+}
+
+function Start-MsSession {
+    if ($script:MsWorker) { $script:MsSync.Commands.Enqueue(@{ Name = 'show' }); return }
+    $script:MsSync.Cancel = $false
+    $old = $null
+    while ($script:MsSync.Commands.TryDequeue([ref]$old)) { }
+    if (-not $ui.WorkDir.Text.Trim()) { Show-Message 'Choose a work folder first (step 1).' 'Warning' | Out-Null; return }
+    $dir = Join-Path $ui.WorkDir.Text.Trim() 'downloads'
+    $script:MsState = $null
+    $script:MsProductKey = ''
+    Set-MsStatus 'Opening Microsoft page...' '#F59E0B'
+    $script:MsWorker = Start-Background -Arguments @($ModuleText, $script:Queue, $script:MsSync, $script:LogFile, $dir) -Script {
+        param($ModuleText, $Queue, $Sync, $LogFile, $Dir)
+        try {
+            New-Module -Name FlashEngine -ScriptBlock ([scriptblock]::Create($ModuleText)) | Import-Module -Force
+            Set-OrclHost -Sink $Queue -Control $Sync -LogFile $LogFile
+            Invoke-OrclMsSession -DownloadDir $Dir
+        }
+        catch { $Queue.Enqueue([pscustomobject]@{ Kind = 'error'; Message = "Microsoft session: $($_.Exception.Message)"; Percent = -1; Data = $null }) }
+        finally { $Queue.Enqueue([pscustomobject]@{ Kind = 'data'; Message = 'ms-ended'; Percent = -1; Data = $null }) }
+    }.ToString()
+    Update-FinderUi
+}
+
+function Stop-MsSession {
+    param([int]$WaitMs = 6000)
+    if (-not $script:MsWorker) { return }
+    $script:MsSync.Cancel = $true
+    [void]$script:MsWorker.Handle.AsyncWaitHandle.WaitOne($WaitMs)
+}
+
+function Update-MsState {
+    param($State)
+    $script:MsState = $State
+    switch ($State.Phase) {
+        'ready' { Set-MsStatus 'Signed in - choose the product and enter the serial number' '#16A34A' }
+        'signing-in' { Set-MsStatus 'Signing in... finish in the Microsoft window' '#F59E0B' }
+        'signed-out' { Set-MsStatus 'Click "Sign in" in the Microsoft window and sign in with your Microsoft account' '#F59E0B' }
+        'elsewhere' { Set-MsStatus "The Microsoft window is on $($State.host) - go back to the recovery image page" '#F59E0B' }
+        default { Set-MsStatus 'Loading Microsoft page...' '#F59E0B' }
+    }
+    if (-not $script:Finder) { return }
+    $f = $script:Finder.ui
+
+    $products = @($State.products | Where-Object { $_.value })
+    $key = ($products | ForEach-Object { $_.value }) -join '|'
+    if ($key -ne $script:MsProductKey) {
+        $script:MsProductKey = $key
+        $f.MsProduct.ItemsSource = $products
+        $auto = Select-OrclMsProduct -Products $products -Arch (Get-RequiredArch)
+        $pick = $null
+        if ($State.product) { $pick = $products | Where-Object { $_.value -eq $State.product } | Select-Object -First 1 }
+        if (-not $pick -and $auto) { $pick = $products | Where-Object { $_.value -eq $auto } | Select-Object -First 1 }
+        if ($pick) { $f.MsProduct.SelectedItem = $pick }
+        if ($products.Count) { Add-Log ("Microsoft lists {0} products{1}" -f $products.Count, $(if ($pick) { "; selected '$($pick.text)'" } else { '' })) }
+    }
+
+    $links = @($State.links)
+    $f.MsResults.ItemsSource = $links
+    if ($links.Count -eq 1) { $f.MsResults.SelectedIndex = 0 }
+    if ($State.error) { Show-MsMessage $State.error }
+    elseif (-not $links.Count -and $State.results) { Show-MsMessage $State.results '#374151' }
+    else { Show-MsMessage '' }
+    Update-FinderUi
+}
+
+function Invoke-DataEvent {
+    param($Evt)
+    switch ($Evt.Message) {
+        'ms-state' { Update-MsState $Evt.Data }
+        'ms-error' { Show-MsMessage ([string]$Evt.Data); Add-Log ([string]$Evt.Data) 'warn' }
+        'ms-download' {
+            $d = $Evt.Data
+            $script:MsDownloading = $d.State -eq 'inProgress'
+            $pct = if ($d.Total -gt 0) { 100.0 * $d.Received / $d.Total } else { 0 }
+            $text = 'Downloading {0}: {1:N1} of {2:N1} GB' -f $d.Name, ($d.Received / 1GB), ($d.Total / 1GB)
+            if ($d.State -eq 'completed') { $text = "Downloaded $($d.Name)" }
+            if ($d.State -eq 'canceled') { $text = 'Download cancelled.' }
+            if ($d.State -eq 'inProgress') { Set-ConsoleProgress "Downloading $($d.Name)" $pct }
+            if (-not $script:Busy) {
+                $ui.Status.Text = $text
+                $ui.Progress.Value = $pct
+            }
+            if ($script:Finder) {
+                $f = $script:Finder.ui
+                $f.MsProgressText.Text = $text
+                $f.MsProgress.Visibility = if ($d.State -eq 'inProgress') { 'Visible' } else { 'Collapsed' }
+                $f.MsProgress.Value = $pct
+            }
+            Update-FinderUi
+        }
+        'ms-downloaded' {
+            $script:MsDownloading = $false
+            $path = [string]$Evt.Data
+            Add-Log "Recovery image downloaded: $path" 'status'
+            if ($script:Finder) { $script:Finder.Window.Close() }
+            if ($script:Busy) {
+                Add-Log "The app is busy; load $path when the current task finishes." 'warn'
+                $script:PendingImage = $path
+            }
+            else {
+                $ui.ImagePath.Text = $path
+                Start-Prepare -NoPrompt
+            }
+        }
+        'ms-ended' {
+            Stop-Background $script:MsWorker
+            $script:MsWorker = $null
+            $script:MsState = $null
+            $script:MsDownloading = $false
+            $script:MsProductKey = ''
+            if ($script:Finder) {
+                $script:Finder.ui.MsProduct.ItemsSource = $null
+                $script:Finder.ui.MsResults.ItemsSource = $null
+                $script:Finder.ui.MsProgress.Visibility = 'Collapsed'
+            }
+            Set-MsStatus 'Not connected' '#9CA3AF'
+        }
+        'local-scan' {
+            Stop-Background $script:ScanWorker
+            $script:ScanWorker = $null
+            $found = @($Evt.Data)
+            if ($script:MergeScan) {
+                $known = @($script:LocalImages | ForEach-Object { $_.Path.ToLower() })
+                $found = @($script:LocalImages) + @($found | Where-Object { $known -notcontains $_.Path.ToLower() })
+            }
+            $script:LocalImages = @(Add-MatchInfo $found)
+            if ($script:Finder) { $script:Finder.ui.Results.ItemsSource = $script:LocalImages }
+            if ($script:AutoPickOnScan) {
+                $script:AutoPickOnScan = $false
+                $good = @($script:LocalImages | Where-Object { $_.MatchText -eq 'Match' })
+                if ($good.Count -eq 1 -and -not $ui.ImagePath.Text.Trim()) {
+                    $ui.ImagePath.Text = $good[0].Path
+                    Add-Log "Found recovery image $($good[0].Name) - selected it. Click Load image." 'status'
+                }
+                elseif (@($script:LocalImages | Where-Object Usable).Count) {
+                    Add-Log ('Found {0} recovery image(s) on this PC. Use "Find / Download..." to pick one.' -f @($script:LocalImages | Where-Object Usable).Count)
+                }
+            }
+            Update-FinderUi
+        }
+    }
+}
+
+function Add-MatchInfo {
+    param([object[]]$Items)
+    $need = Get-RequiredArch
+    foreach ($i in @($Items | Where-Object { $_ })) {
+        $match = if (-not $i.Valid) { 'Not usable' }
+        elseif (-not $need) { 'OK' }
+        elseif (-not $i.Architecture) { 'Check arch' }
+        elseif ($i.Architecture -eq $need) { 'Match' }
+        else { 'Wrong arch' }
+        $i | Add-Member -Force -NotePropertyName MatchText -NotePropertyValue $match
+        $i | Add-Member -Force -NotePropertyName Usable -NotePropertyValue ($i.Valid -and $match -ne 'Wrong arch')
+        $i | Add-Member -Force -NotePropertyName SizeText -NotePropertyValue ('{0:N1} GB' -f ($i.SizeBytes / 1GB))
+        $i
+    }
+}
+
+function Start-LocalScan {
+    param([object[]]$Roots, [switch]$AutoPick, [switch]$Merge)
+    if ($script:ScanWorker) { return }
+    $script:AutoPickOnScan = [bool]$AutoPick
+    $script:MergeScan = [bool]$Merge
+    $script:ScanWorker = Start-Background -Arguments @($ModuleText, $script:Queue, $Roots) -Script {
+        param($ModuleText, $Queue, $Roots)
+        $res = @()
+        try {
+            New-Module -Name FlashEngine -ScriptBlock ([scriptblock]::Create($ModuleText)) | Import-Module -Force
+            $res = if ($Roots) { @(Find-OrclRecoveryImage -Roots $Roots) } else { @(Find-OrclRecoveryImage) }
+        }
+        catch { $Queue.Enqueue([pscustomobject]@{ Kind = 'warn'; Message = "Image search failed: $($_.Exception.Message)"; Percent = -1; Data = $null }) }
+        $Queue.Enqueue([pscustomobject]@{ Kind = 'data'; Message = 'local-scan'; Percent = -1; Data = $res })
+    }.ToString()
+    Update-FinderUi
+}
+
+function Show-Finder {
+    $fw = [Windows.Markup.XamlReader]::Load((New-Object Xml.XmlNodeReader $finderXaml))
+    $fw.Owner = $window
+    $f = @{}
+    foreach ($node in $finderXaml.SelectNodes('//*[@*[local-name()="Name"]]')) {
+        $name = $node.GetAttribute('Name', 'http://schemas.microsoft.com/winfx/2006/xaml')
+        if ($name) { $f[$name] = $fw.FindName($name) }
+    }
+    $script:Finder = @{ Window = $fw; ui = $f }
+    $f.Serial.Text = [string]$script:Settings.Serial
+
+    $f.MsConnect.Add_Click({ Start-MsSession })
+    $f.MsShow.Add_Click({ $script:MsSync.Commands.Enqueue(@{ Name = 'show' }) })
+    $f.MsForget.Add_Click({
+            if ((Show-Message 'Sign out and delete the saved Microsoft sign-in used by OrclSSDFlash?' 'Question' 'YesNo') -ne 'Yes') { return }
+            Stop-MsSession
+            try { Remove-OrclEdgeProfile; Add-Log 'Saved Microsoft sign-in removed.' 'status' }
+            catch { Show-Message "Could not remove the saved sign-in yet (Edge may still be closing). Try again in a few seconds.`n`n$($_.Exception.Message)" 'Warning' | Out-Null }
+        })
+    $f.Serial.Add_TextChanged({ Update-FinderUi })
+    $f.MsProduct.Add_SelectionChanged({ Update-FinderUi })
+    $f.MsResults.Add_SelectionChanged({ Update-FinderUi })
+    $f.MsSearch.Add_Click({
+            $p = $script:Finder.ui.MsProduct.SelectedItem
+            $serial = $script:Finder.ui.Serial.Text.Trim()
+            $script:Settings.Serial = $serial
+            Show-MsMessage ''
+            $script:Finder.ui.MsResults.ItemsSource = $null
+            $script:Finder.ui.MsProgressText.Text = 'Searching Microsoft...'
+            $script:MsSync.Commands.Enqueue(@{ Name = 'search'; ProductValue = $p.value; ProductText = $p.text; Serial = $serial })
+        })
+    $f.MsDownload.Add_Click({
+            $link = $script:Finder.ui.MsResults.SelectedItem
+            if (-not $link) { return }
+            $script:MsDownloading = $true
+            $script:Finder.ui.MsProgressText.Text = "Starting download: $($link.text)"
+            $script:MsSync.Commands.Enqueue(@{ Name = 'download'; Url = $link.href })
+            Update-FinderUi
+        })
+    $f.MsCancelDownload.Add_Click({ $script:MsSync.Commands.Enqueue(@{ Name = 'cancel-download' }) })
+    $f.SerialHelp.Add_MouseLeftButtonUp({
+            Show-Message ("Finding the serial number of a Surface Laptop 7`n`n" +
+                "- Printed on the underside of the laptop (small text near the hinge).`n" +
+                "- Works without an SSD: open Surface UEFI - hold Volume Up, press and release Power, keep holding Volume Up until the UEFI screen appears - then look under PC information.`n" +
+                "- On the original box label.`n`nThe serial is 12 characters, letters and numbers.") | Out-Null
+        })
+    $f.Results.Add_SelectionChanged({ Update-FinderUi })
+    $useLocal = {
+        $sel = $script:Finder.ui.Results.SelectedItem
+        if (-not $sel -or -not $sel.Usable -or $script:Busy) { return }
+        $ui.ImagePath.Text = $sel.Path
+        $script:Finder.Window.Close()
+        if (-not $script:Busy) { Start-Prepare }
+    }
+    $f.UseSelected.Add_Click($useLocal)
+    $f.Results.Add_MouseDoubleClick($useLocal)
+    $f.Rescan.Add_Click({ $script:LocalImages = @(); $script:Finder.ui.Results.ItemsSource = $null; Start-LocalScan })
+    $f.AddFolder.Add_Click({
+            $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+            $dlg.Description = 'Search this folder (and 4 levels below) for recovery images'
+            if ($dlg.ShowDialog() -eq 'OK') { Start-LocalScan -Roots @([pscustomobject]@{ Path = $dlg.SelectedPath; Depth = 4 }) -Merge }
+        })
+    $f.CloseFinder.Add_Click({ $script:Finder.Window.Close() })
+
+    $f.Results.ItemsSource = @(Add-MatchInfo $script:LocalImages)
+    if (-not $script:LocalImages -and -not $script:ScanWorker) { Start-LocalScan }
+    if ($script:MsState) { Update-MsState $script:MsState }
+    Update-FinderUi
+    try { [void]$fw.ShowDialog() }
+    finally {
+        $script:Settings.Serial = $f.Serial.Text.Trim()
+        $script:Finder = $null
+    }
+}
+
+#endregion
+
+#region Event handlers
+
+$ui.WorkDir.Text = if ($script:Settings.WorkDir) { [string]$script:Settings.WorkDir } else { Get-OrclDefaultWorkDir }
+if ($null -ne $script:Settings.DeviceIndex -and [int]$script:Settings.DeviceIndex -lt $ui.DeviceProfile.Items.Count) {
+    $ui.DeviceProfile.SelectedIndex = [int]$script:Settings.DeviceIndex
+}
+if ($script:Settings.RecoverySize) { $ui.RecoverySize.Text = [string]$script:Settings.RecoverySize }
+Update-WorkFree
+
+$ui.BrowseFile.Add_Click({
+        $dlg = New-Object Microsoft.Win32.OpenFileDialog
+        $dlg.Title = 'Select the Surface recovery image'
+        $dlg.Filter = 'Surface recovery image (*.zip;*.wim;*.swm;*.esd)|*.zip;*.wim;*.swm;*.esd|All files (*.*)|*.*'
+        if ($dlg.ShowDialog($window)) { $ui.ImagePath.Text = $dlg.FileName }
+    })
+
+$ui.BrowseFolder.Add_Click({
+        $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+        $dlg.Description = 'Select the extracted recovery image folder (or the recovery USB drive)'
+        if ($dlg.ShowDialog() -eq 'OK') { $ui.ImagePath.Text = $dlg.SelectedPath }
+    })
+
+$ui.BrowseWork.Add_Click({
+        $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+        $dlg.Description = 'Folder for the extracted image (about 20 GB free needed)'
+        if ($dlg.ShowDialog() -eq 'OK') { $ui.WorkDir.Text = Join-Path $dlg.SelectedPath 'OrclSSDFlash-work' }
+    })
+
+$ui.ImagePath.Add_TextChanged({
+        if ($script:Prepared -and $ui.ImagePath.Text.Trim() -ne $script:PreparedFor) { Reset-Prepared }
+        $p = $ui.ImagePath.Text.Trim()
+        $exists = $false
+        if ($p) { try { $exists = Test-Path -LiteralPath $p } catch { } }
+        if ($exists -and -not $script:Prepared) {
+            $ui.ImageInfo.Text = 'Click Load image to read the image.'
+        }
+        Update-Ui
+    })
+$ui.WorkDir.Add_TextChanged({ Update-WorkFree })
+$ui.Editions.Add_SelectionChanged({ Show-ImageInfo; Update-Ui; Update-LayoutPreview })
+$ui.DeviceProfile.Add_SelectionChanged({ Show-ImageInfo; Update-Ui })
+
+$ui.Confirm.Add_TextChanged({ Update-Ui })
+$ui.RecoverySize.Add_TextChanged({ Update-Ui; Update-LayoutPreview })
+$ui.Refresh.Add_Click({ Update-Disks })
+$ui.ShowVirtual.Add_Click({ Update-Disks })
+
+function Start-Prepare {
+    param([switch]$NoPrompt)
+    if ($script:Busy) { return }
+    $path = $ui.ImagePath.Text.Trim().Trim('"')
+    $ui.ImagePath.Text = $path
+    $exists = $false
+    try { $exists = Test-Path -LiteralPath $path } catch { }
+    if (-not $exists) { Show-Message "File or folder not found:`n$path" 'Warning' | Out-Null; return }
+    $work = $ui.WorkDir.Text.Trim()
+    if (-not $work) { Show-Message 'Choose a work folder first.' 'Warning' | Out-Null; return }
+    $script:PreparingFor = $path
+    if (-not $NoPrompt -and $path -match '\.zip$' -and $work -match '\\OneDrive') {
+        if ((Show-Message "The work folder is inside OneDrive, which will try to sync about 15 GB of extracted files.`n`nContinue anyway?" 'Warning' 'YesNo') -ne 'Yes') { return }
+    }
+    Reset-Prepared
+    $script:Settings.LastImage = $path
+    Add-Log "Loading image: $path" 'status'
+    Start-Worker 'prepare' @{ Path = $path; WorkDir = $work }
+}
+
+$ui.Prepare.Add_Click({ Start-Prepare })
+$ui.FindImage.Add_Click({ Show-Finder })
+
+$ui.Flash.Add_Click({
+        $disk = $script:SelectedDisk
+        $img = $ui.Editions.SelectedItem
+        if (-not $disk -or -not $img -or -not $script:Prepared) { return }
+        $msg = "ALL DATA on this disk will be permanently erased:`n`n    Disk {0}: {1}`n    {2}, {3}, serial {4}`n`nIt will receive:`n    {5}`n`nContinue?" -f `
+            $disk.Number, $disk.FriendlyName, $disk.SizeText, $disk.BusType, $disk.SerialNumber, $img.Label
+        if ((Show-Message $msg 'Warning' 'YesNo') -ne 'Yes') { return }
+        Add-Log ("Flashing disk {0} ({1}) with {2}" -f $disk.Number, $disk.FriendlyName, $img.Label) 'status'
+        Start-Worker 'flash' @{
+            Prepared        = $script:Prepared
+            DiskNumber      = [int]$disk.Number
+            DiskFingerprint = $disk.Fingerprint
+            Index           = [int]$img.Index
+            WorkDir         = $ui.WorkDir.Text.Trim()
+            RecoverySizeMB  = (Get-RecoverySize)
+            UseBootEx       = [bool]$ui.BootEx.IsChecked
+            Verify          = [bool]$ui.Verify.IsChecked
+            KeepExtracted   = $true
+            KeepOnline      = -not [bool]$ui.TakeOffline.IsChecked
+            AllowVirtual    = [bool]$ui.ShowVirtual.IsChecked
+        }
+    })
+
+$ui.Cancel.Add_Click({
+        $text = if ($script:Mode -eq 'flash') { "Stop flashing now?`n`nThe SSD will be left incomplete and must be flashed again." } else { 'Stop loading the image?' }
+        if ((Show-Message $text 'Question' 'YesNo') -eq 'Yes') {
+            $script:Sync.Cancel = $true
+            $ui.Status.Text = 'Cancelling...'
+            $ui.Cancel.IsEnabled = $false
+        }
+    })
+
+$ui.CopyLog.Add_Click({ $t = Get-ConsoleText; if ($t.Trim()) { try { [Windows.Clipboard]::SetText($t) } catch { Add-Log "Clipboard is busy: $($_.Exception.Message)" 'warn' } } })
+$ui.ClearLog.Add_Click({ $ui.Log.Document.Blocks.Clear(); $script:ProgressRun = $null })
+$ui.OpenLogs.Add_Click({
+        $dir = Split-Path -Parent $script:LogFile
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        Start-Process explorer.exe -ArgumentList "`"$dir`""
+    })
+$ui.GetImage.Add_Click({ Show-Finder })
+$ui.Help.Add_Click({
+        Show-Message ("How to use OrclSSDFlash`n`n" +
+            "1. Download the Surface Laptop 7 recovery image from Microsoft (needs a device serial number). Keep it as a .zip.`n" +
+            "2. Put the M.2 2230 NVMe SSD in a USB NVMe enclosure (or a free M.2 slot) and connect it.`n" +
+            "3. Pick the .zip, click Load image, select the SSD, type ERASE and click Erase and Flash SSD.`n" +
+            "4. When done, install the SSD in the Surface Laptop 7 and power on. Windows setup starts on first boot.`n`n" +
+            "To flash several SSDs, keep the app open: the loaded image is reused, so just plug in the next SSD, select it and flash again.`n`n" +
+            "Notes`n" +
+            "- Surface Laptop 7 is ARM64 (Snapdragon X). With that device selected, x64 images are refused.`n" +
+            "- Any capacity of M.2 2230 NVMe SSD of 128 GB or more works; 256 GB+ is recommended.`n" +
+            "- The disk running this PC's Windows can never be selected.`n" +
+            "- Logs: $(Split-Path -Parent $script:LogFile)") | Out-Null
+    })
+
+$window.Add_Closing({
+        param($sender, $e)
+        if ($script:Busy) {
+            $text = if ($script:Mode -eq 'flash') { "Flashing is in progress. Cancel it and exit?`n`nThe SSD will be left incomplete." } else { 'Loading is in progress. Cancel it and exit?' }
+            $e.Cancel = $true
+            if ((Show-Message $text 'Warning' 'YesNo') -eq 'Yes') {
+                $script:Sync.Cancel = $true
+                $script:CloseWhenDone = $true
+                $ui.Status.Text = 'Cancelling, will close when stopped...'
+            }
+            return
+        }
+        if ($script:MsDownloading) {
+            if ((Show-Message 'A recovery image is still downloading. Stop the download and exit?' 'Warning' 'YesNo') -ne 'Yes') { $e.Cancel = $true; return }
+        }
+        Stop-MsSession -WaitMs 4000
+        Save-Settings
+        if ($ui.CleanupOnExit.IsChecked -and $script:Prepared -and $script:Prepared.Extracted -and (Test-Path -LiteralPath $script:Prepared.ExtractDir)) {
+            Write-UiLogFile "Deleting extracted files in $($script:Prepared.ExtractDir)"
+            Remove-Item -LiteralPath $script:Prepared.ExtractDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    })
+
+# Refresh the disk list shortly after any device arrival/removal (WM_DEVICECHANGE).
+$deviceTimer = New-Object Windows.Threading.DispatcherTimer
+$deviceTimer.Interval = [TimeSpan]::FromMilliseconds(1500)
+$deviceTimer.Add_Tick({ $deviceTimer.Stop(); Update-Disks })
+$window.Add_SourceInitialized({
+        $hwnd = (New-Object Windows.Interop.WindowInteropHelper $window).Handle
+        $src = [Windows.Interop.HwndSource]::FromHwnd($hwnd)
+        $src.AddHook([Windows.Interop.HwndSourceHook] {
+                param($h, $msg, $wParam, $lParam, [ref]$handled)
+                try { if ($msg -eq 0x0219 -and -not $script:Busy) { $deviceTimer.Stop(); $deviceTimer.Start() } } catch { }
+                [IntPtr]::Zero
+            })
+    })
+
+$pump = New-Object Windows.Threading.DispatcherTimer
+$pump.Interval = [TimeSpan]::FromMilliseconds(100)
+$pump.Add_Tick({ Invoke-QueuePump })
+
+#endregion
+
+Add-Log "OrclSSDFlash $AppVersion started. Log file: $script:LogFile"
+New-LayoutLegend
+Update-Disks
+if ($RenderPreview -and $PreviewDisk -ge 0) {
+    Select-Disk (@($script:DiskList) | Where-Object Number -eq $PreviewDisk | Select-Object -First 1)
+}
+Update-LayoutPreview
+Update-Ui
+if (-not $RenderPreview) {
+    Add-Log 'Looking for Surface recovery images on this PC...'
+    Start-LocalScan -AutoPick
+}
+
+if ($RenderPreview) {
+    $window.Show()
+    $window.UpdateLayout()
+    $w = [int]$window.ActualWidth; $h = [int]$window.ActualHeight
+    $bmp = New-Object Windows.Media.Imaging.RenderTargetBitmap $w, $h, 96, 96, ([Windows.Media.PixelFormats]::Pbgra32)
+    $bmp.Render($window.Content)
+    $enc = New-Object Windows.Media.Imaging.PngBitmapEncoder
+    $enc.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bmp))
+    $fs = [IO.File]::Create($RenderPreview)
+    try { $enc.Save($fs) } finally { $fs.Dispose() }
+    $window.Close()
+    return
+}
+
+$pump.Start()
+try { [void]$window.ShowDialog() }
+finally {
+    $pump.Stop()
+    if ($script:Worker -and -not $script:Worker.Handle.IsCompleted) {
+        $script:Sync.Cancel = $true
+        [void]$script:Worker.Handle.AsyncWaitHandle.WaitOne(30000)
+    }
+}

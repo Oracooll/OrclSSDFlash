@@ -1,0 +1,6 @@
+# Build output (written to the parent folder, but never commit binaries)
+*.exe
+*.pdb
+# Test and preview artifacts
+*.png
+TestResults/
