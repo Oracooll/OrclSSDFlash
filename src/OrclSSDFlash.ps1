@@ -11,7 +11,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 
-$AppVersion = '1.1.0'
+$AppVersion = '1.1.1'
 # The exe passes the engine source in $OrclModuleText (nothing is read from disk); when run as a
 # plain script during development the module file next to this script is used.
 $ModuleText = if (Get-Variable -Name OrclModuleText -ValueOnly -ErrorAction SilentlyContinue) { $OrclModuleText }
@@ -251,7 +251,7 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
           </Expander>
           <Border Background="#FEF2F2" BorderBrush="#FECACA" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,8,0,0">
             <DockPanel>
-              <TextBox x:Name="Confirm" DockPanel.Dock="Right" Width="110" FontWeight="SemiBold"/>
+              <TextBox x:Name="Confirm" DockPanel.Dock="Right" Width="110" FontWeight="SemiBold" AutomationProperties.Name="Type ERASE to confirm erasing the selected disk"/>
               <TextBlock DockPanel.Dock="Right" Text="Type ERASE to confirm:" VerticalAlignment="Center" Margin="12,0,8,0"/>
               <TextBlock x:Name="ConfirmTarget" Foreground="#991B1B" TextWrapping="Wrap" VerticalAlignment="Center"
                          Text="Select a target SSD. Everything on it will be erased."/>
@@ -506,7 +506,8 @@ function Write-UiLogFile {
 
 function Show-Message {
     param([string]$Text, [string]$Icon = 'Information', [string]$Buttons = 'OK')
-    [Windows.MessageBox]::Show($window, $Text, 'OrclSSDFlash', $Buttons, $Icon)
+    $default = if ($Buttons -eq 'YesNo') { 'No' } else { 'OK' }
+    [Windows.MessageBox]::Show($window, $Text, 'OrclSSDFlash', $Buttons, $Icon, $default)
 }
 
 function Get-RecoverySize {
@@ -538,11 +539,13 @@ function Update-Ui {
     }
     $ui.Editions.IsEnabled = (-not $busy) -and $script:Prepared -and $ui.Editions.Items.Count -gt 1
     $ui.Prepare.IsEnabled = (-not $busy) -and [bool]$ui.ImagePath.Text.Trim()
-    $ui.Cancel.IsEnabled = $busy
+    $ui.Cancel.IsEnabled = $busy -and -not $script:Sync.Cancel
 
     $disk = $script:SelectedDisk
+    $ui.Confirm.IsEnabled = -not $busy -and $disk -and $disk.Eligible
     if ($disk -and $disk.Eligible) {
         $ui.ConfirmTarget.Text = 'Disk {0} - {1} ({2}, {3}) will be completely erased.' -f $disk.Number, $disk.FriendlyName, $disk.SizeText, $disk.BusType
+        if ($disk.DataWarning) { $ui.ConfirmTarget.Text += " $($disk.DataWarning)" }
     }
     elseif ($disk) { $ui.ConfirmTarget.Text = "Disk $($disk.Number) cannot be used: $($disk.Status)." }
     else { $ui.ConfirmTarget.Text = 'Select a target SSD. Everything on it will be erased.' }
@@ -555,22 +558,21 @@ function Update-Ui {
 
 function Update-Disks {
     if ($script:Busy) { return }
-    $keep = if ($script:SelectedDisk) { $script:SelectedDisk.Fingerprint } else { $null }
+    # Arrival, removal or a failed refresh invalidates the operator's previous consent.
+    $script:SelectedDisk = $null
+    $ui.Confirm.Text = ''
     Add-Log 'Get-Disk | Sort-Object Number' 'cmd'
     try {
         $disks = @(Get-OrclDiskCandidate -ProtectedPaths (Get-ProtectedPaths) -AllowVirtual:([bool]$ui.ShowVirtual.IsChecked))
     }
     catch {
         Add-Log "Could not list disks: $($_.Exception.Message)" 'error'
-        return
+        $disks = @()
     }
     foreach ($d in $disks) {
         Add-Log ('  Disk {0,-2} {1,-34} {2,9} {3,-8} {4}' -f $d.Number, $d.FriendlyName, $d.SizeText, $d.BusType, $d.Status)
     }
     $script:DiskList = $disks
-    # Never auto-select a disk: the user must pick the one to erase explicitly.
-    $script:SelectedDisk = $null
-    if ($keep) { $script:SelectedDisk = $disks | Where-Object { $_.Fingerprint -eq $keep -and $_.Eligible } | Select-Object -First 1 }
     Update-DiskRows
     Update-Ui
 }
@@ -612,6 +614,7 @@ function Show-ImageInfo {
 
 function Start-Worker {
     param([string]$Mode, [hashtable]$Params)
+    if ($script:Busy -or $script:Worker) { return }
     $script:Sync.Cancel = $false
     $script:Busy = $true
     $script:Mode = $Mode
@@ -682,15 +685,16 @@ function Complete-Worker {
         $ui.Confirm.Text = ''
         if (-not $outcome.Error -and $outcome.Result) {
             $r = $outcome.Result
-            $ui.Status.Text = "Done. Disk $($r.DiskNumber) is ready."
-            $unplug = if ($r.TakenOffline) { 'The SSD has been taken offline, so you can unplug it now.' } else { 'Use "Safely remove hardware" before unplugging the SSD.' }
+            $offlineWarning = $ui.TakeOffline.IsChecked -and -not $r.TakenOffline
+            $ui.Status.Text = if ($offlineWarning) { "Disk $($r.DiskNumber) written. Offline status unconfirmed." } else { "Disk $($r.DiskNumber) written." }
+            $unplug = if ($r.TakenOffline) { 'Disk offline confirmed. For USB, use Safely Remove Hardware before disconnecting.' } else { 'Offline status unconfirmed. Keep the drive connected until Windows confirms safe removal or shut down the PC.' }
             $re = if ($r.RecoveryOk) { '' } else { "`n`nNote: Windows Recovery could not be registered. After setup, run 'reagentc /enable' as admin on the Surface." }
-            Show-Message ("The SSD is ready.`n`n{0}`n`nNext steps:`n1. Install the SSD in the Surface Laptop (power off, charger unplugged).`n2. Turn it on. Windows setup starts after a few minutes and may restart once or twice.`n3. If it does not boot, open Surface UEFI (hold Volume Up while pressing Power) and check that Secure Boot is enabled and the SSD is listed.{1}" -f $unplug, $re) | Out-Null
+            Show-Message ("Disk write complete.`n`n{0}`n`nNext steps:`n1. Install the SSD in the Surface Laptop (power off, charger unplugged).`n2. Turn it on. Windows setup starts after a few minutes and may restart once or twice.`n3. If it does not boot, open Surface UEFI (hold Volume Up while pressing Power) and check that Secure Boot is enabled and the SSD is listed.{1}" -f $unplug, $re) | Out-Null
         }
         else {
-            $ui.Status.Text = if ($outcome.Error -eq 'Cancelled.') { 'Cancelled. The SSD is incomplete; flash it again before use.' } else { 'Flash failed. See the log.' }
+            $ui.Status.Text = if ($outcome.Error -eq 'Cancelled.') { 'Cancelled. Check the log for incomplete steps.' } else { 'Flash failed. See the log.' }
             if ($outcome.Error -ne 'Cancelled.') {
-                Show-Message "Flashing failed:`n`n$($outcome.Error)`n`nThe SSD is not usable yet. Fix the problem and flash again. Details are in the log." 'Error' | Out-Null
+                Show-Message "Flashing failed:`n`n$($outcome.Error)`n`nCheck the log before using the disk. If partitioning started, the installation may be incomplete." 'Error' | Out-Null
             }
         }
         Update-Disks
@@ -920,14 +924,23 @@ function Update-DiskRows {
         $frame.Tag = $d
         if ($d.Eligible) {
             $frame.Cursor = [Windows.Input.Cursors]::Hand
-            $frame.ToolTip = "Click to flash this disk. Everything on it will be erased."
+            $frame.ToolTip = "Select disk $($d.Number). Flashing erases the entire disk. $($d.DataWarning)"
+            $frame.Focusable = $true
+            [Windows.Automation.AutomationProperties]::SetName($frame, "Select disk $($d.Number), $caption. $($d.DataWarning)")
+            $frame.Add_KeyDown({
+                    param($s, $e)
+                    if (-not $script:Busy -and $e.Key -in 'Space','Return') {
+                        $e.Handled = $true
+                        Select-Disk $s.Tag
+                    }
+                })
             $frame.Add_MouseLeftButtonUp({ param($s, $e) if (-not $script:Busy) { Select-Disk $s.Tag } })
         }
         else {
             $frame.Opacity = 0.5
             $frame.ToolTip = "Locked: $($d.Status)"
         }
-        $script:DiskFrames[$d.Fingerprint] = $frame
+        $script:DiskFrames[$d.Number] = $frame
         [void]$ui.DiskRows.Children.Add($frame)
     }
     if (-not @($script:DiskList).Count) {
@@ -938,9 +951,9 @@ function Update-DiskRows {
 }
 
 function Update-DiskSelectionStyle {
-    foreach ($fp in @($script:DiskFrames.Keys)) {
-        $f = $script:DiskFrames[$fp]
-        $sel = $script:SelectedDisk -and $script:SelectedDisk.Fingerprint -eq $fp
+    foreach ($number in @($script:DiskFrames.Keys)) {
+        $f = $script:DiskFrames[$number]
+        $sel = $script:SelectedDisk -and $script:SelectedDisk.Number -eq $number
         $f.BorderBrush = if ($sel) { New-Brush '#DC2626' } else { New-Brush '#00000000' }
         $f.Background = if ($sel) { New-Brush '#FEF2F2' } else { New-Brush '#00000000' }
     }
@@ -1373,12 +1386,12 @@ $ui.ImagePath.Add_TextChanged({
         }
         Update-Ui
     })
-$ui.WorkDir.Add_TextChanged({ Update-WorkFree })
-$ui.Editions.Add_SelectionChanged({ Show-ImageInfo; Update-Ui; Update-LayoutPreview })
-$ui.DeviceProfile.Add_SelectionChanged({ Show-ImageInfo; Update-Ui })
+$ui.WorkDir.Add_TextChanged({ $ui.Confirm.Text = ''; Update-WorkFree; Update-Ui })
+$ui.Editions.Add_SelectionChanged({ $ui.Confirm.Text = ''; Show-ImageInfo; Update-Ui; Update-LayoutPreview })
+$ui.DeviceProfile.Add_SelectionChanged({ $ui.Confirm.Text = ''; Show-ImageInfo; Update-Ui })
 
 $ui.Confirm.Add_TextChanged({ Update-Ui })
-$ui.RecoverySize.Add_TextChanged({ Update-Ui; Update-LayoutPreview })
+$ui.RecoverySize.Add_TextChanged({ $ui.Confirm.Text = ''; Update-Ui; Update-LayoutPreview })
 $ui.Refresh.Add_Click({ Update-Disks })
 $ui.ShowVirtual.Add_Click({ Update-Disks })
 
@@ -1406,12 +1419,16 @@ $ui.Prepare.Add_Click({ Start-Prepare })
 $ui.FindImage.Add_Click({ Show-Finder })
 
 $ui.Flash.Add_Click({
+        if ($script:Busy -or -not $ui.Flash.IsEnabled) { return }
         $disk = $script:SelectedDisk
         $img = $ui.Editions.SelectedItem
         if (-not $disk -or -not $img -or -not $script:Prepared) { return }
         $msg = "ALL DATA on this disk will be permanently erased:`n`n    Disk {0}: {1}`n    {2}, {3}, serial {4}`n`nIt will receive:`n    {5}`n`nContinue?" -f `
             $disk.Number, $disk.FriendlyName, $disk.SizeText, $disk.BusType, $disk.SerialNumber, $img.Label
-        if ((Show-Message $msg 'Warning' 'YesNo') -ne 'Yes') { return }
+        if ($disk.DataWarning) { $msg = $disk.DataWarning + "`n`n" + $msg }
+        if ((Show-Message $msg 'Warning' 'YesNo') -ne 'Yes') { $ui.Confirm.Text = ''; return }
+        # Modal dialogs still process device notifications and completed downloads.
+        if ($script:Busy -or -not $ui.Flash.IsEnabled -or $script:SelectedDisk -ne $disk -or $ui.Editions.SelectedItem -ne $img) { return }
         Add-Log ("Flashing disk {0} ({1}) with {2}" -f $disk.Number, $disk.FriendlyName, $img.Label) 'status'
         Start-Worker 'flash' @{
             Prepared        = $script:Prepared

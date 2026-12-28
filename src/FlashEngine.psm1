@@ -1121,6 +1121,32 @@ function Test-OrclDynamicDisk {
     $false
 }
 
+function Get-OrclDataWarning {
+    param($Disk)
+    if ($Disk.PartitionStyle -eq 'RAW') { return '' }
+    foreach ($partition in @(Get-Partition -DiskNumber $Disk.Number -ErrorAction SilentlyContinue)) {
+        foreach ($path in @($partition.AccessPaths)) {
+            if ($path -and [IO.File]::Exists([IO.Path]::Combine($path, 'Windows\System32\config\SYSTEM'))) {
+                return 'Existing Windows installation found. Windows and all user files will be erased.'
+            }
+        }
+    }
+    'This disk has a partition table. Back up any files before proceeding.'
+}
+
+function Enter-OrclDiskLock {
+    param([int]$DiskNumber)
+    # Keep the named object alive for the entire operation, including cleanup.
+    $created = $false
+    $handle = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset,
+        "Global\OrclSSDFlash-Disk-$DiskNumber", [ref]$created)
+    if (-not $created) {
+        $handle.Dispose()
+        throw "Disk $DiskNumber is already in use by another OrclSSDFlash operation."
+    }
+    $handle
+}
+
 function Get-OrclDiskCandidate {
     [CmdletBinding()]
     param(
@@ -1139,6 +1165,7 @@ function Get-OrclDiskCandidate {
             $reason = "Enclosure reports $($d.LogicalSectorSize)-byte sectors; the Surface would not boot. Use a different USB NVMe enclosure."
         }
         elseif (Test-OrclDynamicDisk $d.Number) { $reason = 'Dynamic disk' }
+        elseif (-not (([string]$d.UniqueId).Trim() -or ([string]$d.SerialNumber).Trim())) { $reason = 'Missing disk identity' }
         $serial = if ($d.SerialNumber) { ([string]$d.SerialNumber).Trim() } else { '' }
         [pscustomobject]@{
             Number         = [int]$d.Number
@@ -1152,6 +1179,7 @@ function Get-OrclDiskCandidate {
             IsOffline      = [bool]$d.IsOffline
             Fingerprint    = '{0}|{1}|{2}' -f $d.UniqueId, $serial, $d.Size
             Eligible       = -not $reason
+            DataWarning    = if ($reason) { '' } else { Get-OrclDataWarning $d }
             Status         = if ($reason) { $reason } elseif ($d.IsOffline) { 'Available (offline)' } else { 'Available' }
         }
     }
@@ -1338,19 +1366,39 @@ function Wait-OrclVolume {
     }
 }
 
+function Assert-OrclVolumeOwner {
+    param([int]$DiskNumber, [string]$Letter, [int]$PartitionNumber)
+    $part = Get-Partition -DriveLetter $Letter -ErrorAction Stop
+    if (-not $part -or $part.DiskNumber -ne $DiskNumber -or $part.PartitionNumber -ne $PartitionNumber) {
+        throw "Unexpected disk or partition for drive $Letter. Operation stopped."
+    }
+    $part
+}
+
 function Initialize-OrclTargetDisk {
     param(
         [Parameter(Mandatory)][int]$DiskNumber,
         [Parameter(Mandatory)][string[]]$Letters,
+        [Parameter(Mandatory)][string]$Fingerprint,
+        [string[]]$ProtectedPaths,
+        [switch]$AllowVirtual,
         [int]$EfiSizeMB = 260,
         [int]$RecoverySizeMB = 1024
     )
     $script = New-OrclDiskpartScript -DiskNumber $DiskNumber -SystemLetter $Letters[0] -WindowsLetter $Letters[1] `
         -RecoveryLetter $Letters[2] -EfiSizeMB $EfiSizeMB -RecoverySizeMB $RecoverySizeMB
+    $null = Assert-OrclSafeTarget -DiskNumber $DiskNumber -Fingerprint $Fingerprint -ProtectedPaths $ProtectedPaths -AllowVirtual:$AllowVirtual
+    Test-OrclCancel
     Invoke-OrclDiskpart $script | Out-Null
     Wait-OrclVolume -Letters $Letters
     Update-HostStorageCache -ErrorAction SilentlyContinue
-    $re = Get-Partition -DriveLetter $Letters[2] -ErrorAction Stop
+    $null = Assert-OrclVolumeOwner $DiskNumber $Letters[0] 1
+    $null = Assert-OrclVolumeOwner $DiskNumber $Letters[1] 3
+    $re = Assert-OrclVolumeOwner $DiskNumber $Letters[2] 4
+    $msr = Get-Partition -DiskNumber $DiskNumber -PartitionNumber 2 -ErrorAction Stop
+    if (-not $msr -or ([string]$msr.GptType).Trim('{}') -ne 'e3c9e316-0b5c-4db8-817d-f92df00215ae') {
+        throw 'Missing Microsoft Reserved partition.'
+    }
     $wanted = [long]$RecoverySizeMB * 1MB
     if ($re.DiskNumber -ne $DiskNumber -or [math]::Abs($re.Size - $wanted) -gt 64MB) {
         throw ('Partitioning produced an unexpected layout (recovery partition {0:N0} MB, expected {1} MB).' -f ($re.Size / 1MB), $RecoverySizeMB)
@@ -1516,7 +1564,7 @@ function Set-OrclRecovery {
     }
 
     # Now that WinRE is in place, turn the partition into a hidden, protected recovery partition.
-    $part = Get-Partition -DriveLetter $RecoveryLetter -ErrorAction Stop
+    $part = Assert-OrclVolumeOwner $DiskNumber $RecoveryLetter 4
     Write-VolumeCache -DriveLetter $RecoveryLetter -ErrorAction SilentlyContinue
     Invoke-OrclDiskpart (@(
             "select disk $DiskNumber"
@@ -1544,7 +1592,14 @@ function Dismount-OrclTarget {
     }
     if ($TakeOffline) {
         Write-OrclEvent cmd "Set-Disk -Number $DiskNumber -IsOffline `$true"
-        Set-Disk -Number $DiskNumber -IsOffline $true -ErrorAction SilentlyContinue
+        try {
+            Set-Disk -Number $DiskNumber -IsOffline $true -ErrorAction Stop
+            $state = Get-Disk -Number $DiskNumber -ErrorAction Stop
+            if ($state -and $state.IsOffline) { return $true }
+            throw 'Windows still reports the disk online.'
+        }
+        catch { Write-OrclEvent warn "Unable to confirm disk $DiskNumber is offline: $($_.Exception.Message)" }
+        return $false
     }
 }
 
@@ -1579,8 +1634,9 @@ function Invoke-OrclFlash {
     $counter = @{ Step = 0 }
     $next = { param($title) $counter.Step++; Write-OrclEvent status ('Step {0}/{1}: {2}' -f $counter.Step, $steps, $title); Write-OrclEvent progress $title -Percent 0 }
 
-    Enter-OrclNoSleep
+    $diskLock = Enter-OrclDiskLock $DiskNumber
     try {
+        Enter-OrclNoSleep
         . $next 'Preparing recovery image'
         if (-not $source) { $source = Initialize-OrclImageSource -Path $ImagePath -WorkDir $WorkDir }
         else { Write-OrclEvent log "Using prepared image $($source.ImageFile)" }
@@ -1606,7 +1662,7 @@ function Invoke-OrclFlash {
         . $next 'Partitioning target disk (all data will be erased)'
         $letters = @(Get-OrclFreeDriveLetter -Count 3)
         Write-OrclEvent log ('Temporary letters: System={0}: Windows={1}: Recovery={2}:' -f $letters[0], $letters[1], $letters[2])
-        Initialize-OrclTargetDisk -DiskNumber $DiskNumber -Letters $letters -RecoverySizeMB $RecoverySizeMB
+        Initialize-OrclTargetDisk -DiskNumber $DiskNumber -Letters $letters -RecoverySizeMB $RecoverySizeMB -Fingerprint $disk.Fingerprint -ProtectedPaths $protectedPaths -AllowVirtual:$AllowVirtual
         Test-OrclCancel
 
         . $next 'Applying Windows image'
@@ -1623,7 +1679,7 @@ function Invoke-OrclFlash {
         $recoveryOk = Set-OrclRecovery -DiskNumber $DiskNumber -WindowsLetter $letters[1] -RecoveryLetter $letters[2]
 
         . $next 'Finalizing disk'
-        Dismount-OrclTarget -DiskNumber $DiskNumber -Letters $letters -TakeOffline:(-not $KeepOnline)
+        $offline = Dismount-OrclTarget -DiskNumber $DiskNumber -Letters $letters -TakeOffline:(-not $KeepOnline)
         $letters = $null
         Write-OrclEvent progress 'Done' -Percent 100
         $succeeded = $true
@@ -1634,7 +1690,7 @@ function Invoke-OrclFlash {
             Image        = $image.Label
             BootArch     = $bootArch
             RecoveryOk   = $recoveryOk
-            TakenOffline = -not $KeepOnline
+            TakenOffline = [bool]$offline
             Elapsed      = $elapsed
         }
     }
@@ -1652,6 +1708,7 @@ function Invoke-OrclFlash {
                 Write-OrclEvent log "Extracted image kept for retry: $($source.ExtractDir)"
             }
         }
+        $diskLock.Dispose()
         Exit-OrclNoSleep
     }
 }
