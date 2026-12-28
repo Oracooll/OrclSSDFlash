@@ -5,13 +5,15 @@ param(
     # Render the window to a PNG instead of showing it (used for screenshots/tests).
     [string]$RenderPreview,
     # With -RenderPreview: select this disk number first so the layout preview is drawn.
-    [int]$PreviewDisk = -1
+    [int]$PreviewDisk = -1,
+    [ValidateSet("Light", "Dark", "System")][string]$PreviewTheme = "Light",
+    [switch]$PreviewExpert
 )
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 
-$AppVersion = '1.1.1'
+$AppVersion = '1.2.0'
 # The exe passes the engine source in $OrclModuleText (nothing is read from disk); when run as a
 # plain script during development the module file next to this script is used.
 $ModuleText = if (Get-Variable -Name OrclModuleText -ValueOnly -ErrorAction SilentlyContinue) { $OrclModuleText }
@@ -38,12 +40,12 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="OrclSSDFlash" Width="1000" Height="1040" MinWidth="840" MinHeight="680"
-        WindowStartupLocation="CenterScreen" Background="#F3F4F6"
+        WindowStartupLocation="CenterScreen" Background="{DynamicResource CanvasBrush}" Foreground="{DynamicResource InkBrush}"
         FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True">
   <Window.Resources>
     <Style x:Key="Card" TargetType="Border">
-      <Setter Property="Background" Value="White"/>
-      <Setter Property="BorderBrush" Value="#E5E7EB"/>
+      <Setter Property="Background" Value="{DynamicResource CardBrush}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource EdgeBrush}"/>
       <Setter Property="BorderThickness" Value="1"/>
       <Setter Property="CornerRadius" Value="8"/>
       <Setter Property="Padding" Value="14,12"/>
@@ -60,12 +62,18 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
       <Setter Property="FontSize" Value="15"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
       <Setter Property="VerticalAlignment" Value="Center"/>
-      <Setter Property="Foreground" Value="#111827"/>
+      <Setter Property="Foreground" Value="{DynamicResource InkBrush}"/>
     </Style>
     <Style x:Key="Hint" TargetType="TextBlock">
-      <Setter Property="Foreground" Value="#6B7280"/>
+      <Setter Property="Foreground" Value="{DynamicResource HintBrush}"/>
       <Setter Property="TextWrapping" Value="Wrap"/>
     </Style>
+    <Style TargetType="CheckBox">
+      <Setter Property="Foreground" Value="{DynamicResource InkBrush}"/>
+      <Setter Property="Margin" Value="0,4,22,4"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style TargetType="Expander"><Setter Property="Foreground" Value="{DynamicResource InkBrush}"/></Style>
     <Style TargetType="Button">
       <Setter Property="Padding" Value="12,5"/>
       <Setter Property="MinWidth" Value="88"/>
@@ -75,10 +83,7 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
       <Setter Property="Padding" Value="4,3"/>
       <Setter Property="VerticalContentAlignment" Value="Center"/>
     </Style>
-    <Style TargetType="CheckBox">
-      <Setter Property="Margin" Value="0,4,22,4"/>
-      <Setter Property="VerticalContentAlignment" Value="Center"/>
-    </Style>
+
     <Style x:Key="Primary" TargetType="Button">
       <Setter Property="Foreground" Value="White"/>
       <Setter Property="Background" Value="#DC2626"/>
@@ -114,22 +119,26 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
     </Style>
   </Window.Resources>
 
-  <DockPanel>
+  <DockPanel Background="{DynamicResource CanvasBrush}">
     <Border DockPanel.Dock="Top" Background="#111827" Padding="20,14">
       <DockPanel>
         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+          <ComboBox x:Name="Theme" Width="92" Margin="0,0,12,0" VerticalAlignment="Center" AutomationProperties.Name="Color theme" ToolTip="Color theme">
+            <ComboBoxItem Content="System"/><ComboBoxItem Content="Light"/><ComboBoxItem Content="Dark"/>
+          </ComboBox>
+          <CheckBox x:Name="Expert" Content="Expert" VerticalAlignment="Center" Foreground="White" Margin="0,0,6,0" ToolTip="Show deployment options and open the technical console"/>
           <Button x:Name="GetImage" Style="{StaticResource Link}" Content="Find / download recovery image"/>
           <Button x:Name="OpenLogs" Style="{StaticResource Link}" Content="Logs"/>
           <Button x:Name="Help" Style="{StaticResource Link}" Content="Help"/>
         </StackPanel>
         <StackPanel>
           <TextBlock x:Name="AppTitle" Text="OrclSSDFlash" Foreground="White" FontSize="20" FontWeight="Bold"/>
-          <TextBlock Text="Install a Surface Laptop recovery image directly onto an M.2 NVMe SSD." Foreground="#9CA3AF"/>
+          <TextBlock Text="Surface recovery for NVMe drives" Foreground="#B6C7DF" TextTrimming="CharacterEllipsis"/>
         </StackPanel>
       </DockPanel>
     </Border>
 
-    <Border DockPanel.Dock="Bottom" Background="White" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0" Padding="18,12">
+    <Border DockPanel.Dock="Bottom" Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource EdgeBrush}" BorderThickness="0,1,0,0" Padding="18,12">
       <Grid>
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="*"/>
@@ -137,7 +146,7 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
         </Grid.ColumnDefinitions>
         <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
           <DockPanel>
-            <TextBlock x:Name="Elapsed" DockPanel.Dock="Right" Foreground="#6B7280"/>
+            <TextBlock x:Name="Elapsed" DockPanel.Dock="Right" Foreground="{DynamicResource HintBrush}"/>
             <TextBlock x:Name="Status" Text="Ready." FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
           </DockPanel>
           <ProgressBar x:Name="Progress" Height="10" Margin="0,6,0,0" Minimum="0" Maximum="100" Foreground="#2563EB"/>
@@ -149,12 +158,13 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
       </Grid>
     </Border>
 
-    <Grid Margin="18,14,18,4">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <Grid Margin="18,14,18,12">
       <Grid.RowDefinitions>
         <RowDefinition Height="Auto"/>
         <RowDefinition Height="Auto"/>
         <RowDefinition Height="Auto"/>
-        <RowDefinition Height="*" MinHeight="120"/>
+        <RowDefinition Height="Auto"/>
       </Grid.RowDefinitions>
 
       <!-- Step 1: image -->
@@ -223,7 +233,7 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
           </ScrollViewer>
           <StackPanel x:Name="AfterHost" Margin="0,4,0,0"/>
           <TextBlock x:Name="DiskHint" Style="{StaticResource Hint}" Margin="0,4,0,0"
-                     Text="Click the SSD to flash (M.2 2230 NVMe in a USB enclosure or spare slot). Updates when drives are plugged in. Windows disks are locked." TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+                     Text="Select a disk by clicking its row or pressing Space. Check the model, capacity and serial before erasing." TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
         </StackPanel>
       </Border>
       <!-- Step 3: options and confirmation -->
@@ -234,11 +244,11 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
             <TextBlock Style="{StaticResource StepTitle}" Text="Options and confirm"/>
           </StackPanel>
           <WrapPanel>
-            <CheckBox x:Name="TakeOffline" Content="Take SSD offline when done (safe to unplug)" IsChecked="True"/>
+            <CheckBox x:Name="TakeOffline" Content="Take SSD offline after writing" IsChecked="True"/>
             <CheckBox x:Name="Verify" Content="Verify files while applying (slower)"/>
             <CheckBox x:Name="CleanupOnExit" Content="Delete extracted files when closing" IsChecked="True"/>
           </WrapPanel>
-          <Expander Header="Advanced" Margin="0,4,0,0">
+          <Expander x:Name="Advanced" Header="Deployment options" Margin="0,4,0,0">
             <StackPanel Margin="18,6,0,0">
               <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
                 <TextBlock Text="Recovery (WinRE) partition size, MB:" VerticalAlignment="Center"/>
@@ -249,11 +259,11 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
               <CheckBox x:Name="ShowVirtual" Content="List virtual disks (VHD/VHDX) - for testing"/>
             </StackPanel>
           </Expander>
-          <Border Background="#FEF2F2" BorderBrush="#FECACA" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,8,0,0">
+          <Border Background="{DynamicResource AlertBrush}" BorderBrush="{DynamicResource AlertEdgeBrush}" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,8,0,0">
             <DockPanel>
               <TextBox x:Name="Confirm" DockPanel.Dock="Right" Width="110" FontWeight="SemiBold" AutomationProperties.Name="Type ERASE to confirm erasing the selected disk"/>
               <TextBlock DockPanel.Dock="Right" Text="Type ERASE to confirm:" VerticalAlignment="Center" Margin="12,0,8,0"/>
-              <TextBlock x:Name="ConfirmTarget" Foreground="#991B1B" TextWrapping="Wrap" VerticalAlignment="Center"
+              <TextBlock x:Name="ConfirmTarget" Foreground="{DynamicResource DangerBrush}" TextWrapping="Wrap" VerticalAlignment="Center"
                          Text="Select a target SSD. Everything on it will be erased."/>
             </DockPanel>
           </Border>
@@ -261,7 +271,8 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
       </Border>
 
       <!-- Live PowerShell console -->
-      <Border Grid.Row="3" Background="#012456" BorderBrush="#0B2E6B" BorderThickness="1" CornerRadius="8">
+      <Expander Grid.Row="3" x:Name="Console" Header="Technical console" Margin="0,3" IsExpanded="False" FontWeight="SemiBold">
+      <Border Height="200" Margin="0,6,0,0" Background="#012456" BorderBrush="#0B2E6B" BorderThickness="1" CornerRadius="8">
         <DockPanel>
           <Border DockPanel.Dock="Top" Background="#0B1F44" CornerRadius="7,7,0,0" Padding="12,5">
             <DockPanel>
@@ -280,7 +291,9 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
           </RichTextBox>
         </DockPanel>
       </Border>
+      </Expander>
     </Grid>
+    </ScrollViewer>
   </DockPanel>
 </Window>
 '@
@@ -289,8 +302,14 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Find recovery image" Width="900" Height="820" MinWidth="760" MinHeight="640"
-        WindowStartupLocation="CenterOwner" Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" ShowInTaskbar="False">
+        WindowStartupLocation="CenterOwner" Background="{DynamicResource CanvasBrush}" Foreground="{DynamicResource InkBrush}" FontFamily="Segoe UI" FontSize="13" ShowInTaskbar="False">
   <Window.Resources>
+    <Style TargetType="CheckBox">
+      <Setter Property="Foreground" Value="{DynamicResource InkBrush}"/>
+      <Setter Property="Margin" Value="0,4,22,4"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+    <Style TargetType="Expander"><Setter Property="Foreground" Value="{DynamicResource InkBrush}"/></Style>
     <Style TargetType="Button">
       <Setter Property="Padding" Value="12,5"/>
       <Setter Property="MinWidth" Value="80"/>
@@ -298,7 +317,7 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
     </Style>
   </Window.Resources>
   <DockPanel Margin="16">
-    <Border DockPanel.Dock="Top" Background="White" BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="8" Padding="14,12" Margin="0,0,0,10">
+    <Border DockPanel.Dock="Top" Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource EdgeBrush}" BorderThickness="1" CornerRadius="8" Padding="14,12" Margin="0,0,0,10">
       <StackPanel>
         <DockPanel>
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
@@ -307,7 +326,7 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
           </StackPanel>
           <TextBlock Text="Search Microsoft servers" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/>
         </DockPanel>
-        <TextBlock Foreground="#6B7280" TextWrapping="Wrap" Margin="0,4,0,10"
+        <TextBlock Foreground="{DynamicResource HintBrush}" TextWrapping="Wrap" Margin="0,4,0,10"
                    Text="Microsoft only releases recovery images to a signed-in Microsoft account for a valid serial number. Sign in on Microsoft's own page in the window that opens - OrclSSDFlash never sees your password. The sign-in is remembered for the next SSD."/>
         <Grid>
           <Grid.ColumnDefinitions>
@@ -338,7 +357,7 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
                        VerticalAlignment="Center" Margin="14,0,0,0"/>
           </StackPanel>
         </Grid>
-        <TextBlock x:Name="MsMessage" TextWrapping="Wrap" Margin="100,8,0,0" Foreground="#991B1B" Visibility="Collapsed"/>
+        <TextBlock x:Name="MsMessage" TextWrapping="Wrap" Margin="100,8,0,0" Foreground="{DynamicResource DangerBrush}" Visibility="Collapsed"/>
         <ListView x:Name="MsResults" Height="96" Margin="100,8,0,0" SelectionMode="Single">
           <ListView.View>
             <GridView>
@@ -353,7 +372,7 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
             <Button x:Name="MsCancelDownload" Content="Cancel download" Visibility="Collapsed"/>
           </StackPanel>
           <StackPanel VerticalAlignment="Center">
-            <TextBlock x:Name="MsProgressText" Foreground="#6B7280" TextTrimming="CharacterEllipsis"/>
+            <TextBlock x:Name="MsProgressText" Foreground="{DynamicResource HintBrush}" TextTrimming="CharacterEllipsis"/>
             <ProgressBar x:Name="MsProgress" Height="6" Margin="0,3,0,0" Maximum="100" Visibility="Collapsed"/>
           </StackPanel>
         </DockPanel>
@@ -369,10 +388,10 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
         <Button x:Name="AddFolder" Content="Search a folder..."/>
       </StackPanel>
     </DockPanel>
-    <Border Background="White" BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="8" Padding="14,12">
+    <Border Background="{DynamicResource CardBrush}" BorderBrush="{DynamicResource EdgeBrush}" BorderThickness="1" CornerRadius="8" Padding="14,12">
       <DockPanel>
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
-          <TextBlock x:Name="ScanStatus" DockPanel.Dock="Right" Foreground="#6B7280" VerticalAlignment="Center"/>
+          <TextBlock x:Name="ScanStatus" DockPanel.Dock="Right" Foreground="{DynamicResource HintBrush}" VerticalAlignment="Center"/>
           <TextBlock Text="Recovery images on this PC" FontSize="15" FontWeight="SemiBold"/>
         </DockPanel>
         <ProgressBar x:Name="ScanProgress" DockPanel.Dock="Top" Height="3" IsIndeterminate="True" Margin="0,0,0,6" Visibility="Collapsed"/>
@@ -419,7 +438,7 @@ $window.Dispatcher.Add_UnhandledException({
         try { Add-Log "Internal error: $($e.Exception.Message)" 'error' } catch { }
     })
 $ui.AppTitle.Text = "OrclSSDFlash $AppVersion"
-if ([Windows.SystemParameters]::WorkArea.Height -lt $window.Height + 20) { $window.WindowState = 'Maximized' }
+
 
 $script:Queue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[object]'
 $script:Sync = [hashtable]::Synchronized(@{ Cancel = $false })
@@ -432,7 +451,7 @@ $script:PreparingFor = $null
 $script:PendingImage = $null
 $script:StartedAt = $null
 $script:CloseWhenDone = $false
-$script:LogFile = New-OrclLogFilePath
+$script:LogFile = if ($RenderPreview) { $null } else { New-OrclLogFilePath }
 $script:DiskRefreshPending = $false
 Set-OrclHost -LogFile $script:LogFile
 
@@ -440,6 +459,7 @@ Set-OrclHost -LogFile $script:LogFile
 
 function New-Brush {
     param([string]$Hex)
+    if ($script:Dark -and $script:DarkColors.ContainsKey($Hex)) { $Hex = $script:DarkColors[$Hex] }
     $b = (New-Object Windows.Media.BrushConverter).ConvertFromString($Hex)
     $b.Freeze()
     $b
@@ -522,6 +542,7 @@ function Get-ProtectedPaths {
 
 function Update-WorkFree {
     $ui.WorkFree.Text = ''
+    if ($RenderPreview) { return }
     try {
         $root = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($ui.WorkDir.Text.Trim()))
         $free = (New-Object IO.DriveInfo $root).AvailableFreeSpace
@@ -550,6 +571,8 @@ function Update-Ui {
     elseif ($disk) { $ui.ConfirmTarget.Text = "Disk $($disk.Number) cannot be used: $($disk.Status)." }
     else { $ui.ConfirmTarget.Text = 'Select a target SSD. Everything on it will be erased.' }
 
+    $ui.Theme.IsEnabled = -not $busy
+    $ui.Expert.IsEnabled = -not $busy
     $ui.DeviceProfile.IsEnabled = -not $busy
     $ready = (-not $busy) -and $script:Prepared -and $ui.Editions.SelectedItem -and (Test-ArchMatch) -and $disk -and $disk.Eligible -and
         ($ui.Confirm.Text.Trim() -ceq 'ERASE') -and ($null -ne (Get-RecoverySize))
@@ -763,6 +786,7 @@ function New-TextLine {
     $tb.FontSize = $Size
     $tb.FontWeight = $Weight
     $tb.Foreground = New-Brush $Color
+    $tb.ToolTip = $Text
     $tb.TextTrimming = 'CharacterEllipsis'
     $tb
 }
@@ -905,11 +929,12 @@ $script:DiskFrames = @{}
 function Update-DiskRows {
     $ui.DiskRows.Children.Clear()
     $script:DiskFrames = @{}
-    foreach ($d in @($script:DiskList)) {
+    foreach ($d in @($script:DiskList | Where-Object { $_ })) {
         $state = if ($d.IsOffline) { 'Offline' } else { 'Online' }
         $style = if ($d.PartitionStyle -eq 'RAW') { 'Not initialized' } else { "Basic $($d.PartitionStyle)" }
         $parts = @()
-        try { $parts = @(Get-OrclCurrentLayout -DiskNumber $d.Number) } catch { }
+        if ($RenderPreview) { $parts = $d.Parts }
+        else { try { $parts = @(Get-OrclCurrentLayout -DiskNumber $d.Number) } catch { } }
         $serial = if ($d.SerialNumber) { " | serial $($d.SerialNumber)" } else { '' }
         $status = if ($d.Eligible) { $d.Status } else { "LOCKED - $($d.Status)" }
         $caption = '{0} | {1}{2} | {3}' -f $d.FriendlyName, $d.BusType, $serial, $status
@@ -1008,7 +1033,15 @@ function Read-Settings {
 }
 
 function Save-Settings {
+    if ($RenderPreview) { return }
     try {
+        $script:Settings.Theme = $ui.Theme.SelectedItem.Content
+        $script:Settings.Expert = [bool]$ui.Expert.IsChecked
+        $script:Settings.Console = [bool]$ui.Console.IsExpanded
+        $script:Settings.Maximized = $window.WindowState -eq "Maximized"
+        if (-not $window.RestoreBounds.IsEmpty) {
+            $script:Settings.Bounds = @($window.RestoreBounds.Left, $window.RestoreBounds.Top, $window.RestoreBounds.Width, $window.RestoreBounds.Height)
+        }
         $script:Settings.WorkDir = $ui.WorkDir.Text.Trim()
         $script:Settings.DeviceIndex = $ui.DeviceProfile.SelectedIndex
         $script:Settings.RecoverySize = $ui.RecoverySize.Text.Trim()
@@ -1019,7 +1052,7 @@ function Save-Settings {
     catch { }
 }
 
-$script:Settings = Read-Settings
+$script:Settings = if ($RenderPreview) { @{} } else { Read-Settings }
 
 #endregion
 
@@ -1274,6 +1307,7 @@ function Start-LocalScan {
 function Show-Finder {
     $fw = [Windows.Markup.XamlReader]::Load((New-Object Xml.XmlNodeReader $finderXaml))
     $fw.Owner = $window
+    Set-ThemeBrushes $fw
     $f = @{}
     foreach ($node in $finderXaml.SelectNodes('//*[@*[local-name()="Name"]]')) {
         $name = $node.GetAttribute('Name', 'http://schemas.microsoft.com/winfx/2006/xaml')
@@ -1350,11 +1384,90 @@ function Show-Finder {
 
 #region Event handlers
 
+$script:DarkColors = @{
+    '#2563EB'='#8CBAFF'; '#111827'='#F1F5F9'; '#374151'='#DBEAFE'; '#4B5563'='#CBD5E1'; '#6B7280'='#B9C9DB'
+    '#F3F4F6'='#101622'; '#FFFFFF'='#1C2637'; '#E5E7EB'='#37465E'; '#FEF2F2'='#3C242F'
+    '#991B1B'='#FFB6B6'; '#FECACA'='#884057'; '#DC2626'='#FF8888'; '#F0FDF4'='#143730'
+}
+function Set-ThemeBrushes {
+    param($View)
+    $View.Resources['CanvasBrush'] = New-Brush '#F3F4F6'
+    $View.Resources['CardBrush'] = New-Brush '#FFFFFF'
+    $View.Resources['EdgeBrush'] = New-Brush '#E5E7EB'
+    $View.Resources['InkBrush'] = New-Brush '#111827'
+    $View.Resources['HintBrush'] = New-Brush '#6B7280'
+    $View.Resources['DangerBrush'] = New-Brush '#991B1B'
+    $View.Resources['AlertBrush'] = New-Brush '#FEF2F2'
+    $View.Resources['AlertEdgeBrush'] = New-Brush '#FECACA'
+}
+function Update-Theme {
+    $choice = $ui.Theme.SelectedItem.Content
+    $script:Dark = $choice -eq 'Dark'
+    if ($choice -eq 'System') {
+        $personalize = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -ErrorAction SilentlyContinue
+        $script:Dark = $personalize.AppsUseLightTheme -eq 0
+    }
+    Set-ThemeBrushes $window
+    Update-WorkFree
+    Show-ImageInfo
+    New-LayoutLegend
+    Update-DiskRows
+}
+function Update-ExpertMode {
+    $expert = [bool]$ui.Expert.IsChecked
+    $ui.Advanced.Visibility = if ($expert) { 'Visible' } else { 'Collapsed' }
+    $ui.Advanced.IsExpanded = $expert
+    $ui.Console.IsExpanded = $expert
+    if (-not $expert) {
+        $ui.BootEx.IsChecked = $false
+        $ui.RecoverySize.Text = '1024'
+        if ($ui.ShowVirtual.IsChecked) {
+            $ui.ShowVirtual.IsChecked = $false
+            Update-Disks
+        }
+    }
+}
+function Restore-Window {
+    $area = [Windows.SystemParameters]::WorkArea
+    $window.MinWidth = [math]::Min($window.MinWidth, $area.Width)
+    $window.MinHeight = [math]::Min($window.MinHeight, $area.Height)
+    $window.Width = [math]::Min($window.Width, $area.Width)
+    $window.Height = [math]::Min($window.Height, $area.Height)
+    if ($RenderPreview) {
+        $window.Height = if ($PreviewExpert) { 1220 } else { 910 }
+        return
+    }
+    $bounds = $script:Settings.Bounds
+    if ($bounds.Count -eq 4) {
+        try {
+            $rect = [Windows.Rect]::new($bounds[0], $bounds[1], $bounds[2], $bounds[3])
+            if ($rect.Width -ge $window.MinWidth -and $rect.Height -ge $window.MinHeight -and $area.Contains($rect)) {
+                $window.WindowStartupLocation = 'Manual'
+                $window.Left = $rect.Left
+                $window.Top = $rect.Top
+                $window.Width = $rect.Width
+                $window.Height = $rect.Height
+            }
+        } catch { }
+    }
+    if ($script:Settings.Maximized) { $window.WindowState = 'Maximized' }
+}
+Restore-Window
+$theme = if ($RenderPreview) { $PreviewTheme } else { $script:Settings.Theme }
+$ui.Theme.SelectedIndex = switch ($theme) { 'Light' { 1 } 'Dark' { 2 } default { 0 } }
+$ui.Expert.IsChecked = if ($RenderPreview) { [bool]$PreviewExpert } else { [bool]$script:Settings.Expert }
+Update-ExpertMode
+if ($script:Settings.ContainsKey('Console')) { $ui.Console.IsExpanded = [bool]$script:Settings.Console }
+Set-ThemeBrushes $window
+$ui.Theme.Add_SelectionChanged({ Update-Theme })
+$ui.Expert.Add_Click({ Update-ExpertMode })
+$ui.Expert.IsEnabled = -not $script:Busy
+
 $ui.WorkDir.Text = if ($script:Settings.WorkDir) { [string]$script:Settings.WorkDir } else { Get-OrclDefaultWorkDir }
 if ($null -ne $script:Settings.DeviceIndex -and [int]$script:Settings.DeviceIndex -lt $ui.DeviceProfile.Items.Count) {
     $ui.DeviceProfile.SelectedIndex = [int]$script:Settings.DeviceIndex
 }
-if ($script:Settings.RecoverySize) { $ui.RecoverySize.Text = [string]$script:Settings.RecoverySize }
+if ($ui.Expert.IsChecked -and $script:Settings.RecoverySize) { $ui.RecoverySize.Text = [string]$script:Settings.RecoverySize }
 Update-WorkFree
 
 $ui.BrowseFile.Add_Click({
@@ -1380,7 +1493,7 @@ $ui.ImagePath.Add_TextChanged({
         if ($script:Prepared -and $ui.ImagePath.Text.Trim() -ne $script:PreparedFor) { Reset-Prepared }
         $p = $ui.ImagePath.Text.Trim()
         $exists = $false
-        if ($p) { try { $exists = Test-Path -LiteralPath $p } catch { } }
+        if ($p -and -not $RenderPreview) { try { $exists = Test-Path -LiteralPath $p } catch { } }
         if ($exists -and -not $script:Prepared) {
             $ui.ImageInfo.Text = 'Click Load image to read the image.'
         }
@@ -1491,6 +1604,7 @@ $window.Add_Closing({
         if ($script:MsDownloading) {
             if ((Show-Message 'A recovery image is still downloading. Stop the download and exit?' 'Warning' 'YesNo') -ne 'Yes') { $e.Cancel = $true; return }
         }
+        if ($RenderPreview) { return }
         Stop-MsSession -WaitMs 4000
         Save-Settings
         if ($ui.CleanupOnExit.IsChecked -and $script:Prepared -and $script:Prepared.Extracted -and (Test-Path -LiteralPath $script:Prepared.ExtractDir)) {
@@ -1508,7 +1622,7 @@ $window.Add_SourceInitialized({
         $src = [Windows.Interop.HwndSource]::FromHwnd($hwnd)
         $src.AddHook([Windows.Interop.HwndSourceHook] {
                 param($h, $msg, $wParam, $lParam, [ref]$handled)
-                try { if ($msg -eq 0x0219 -and -not $script:Busy) { $deviceTimer.Stop(); $deviceTimer.Start() } } catch { }
+                try { if (-not $RenderPreview -and $msg -eq 0x0219 -and -not $script:Busy) { $deviceTimer.Stop(); $deviceTimer.Start() } } catch { }
                 [IntPtr]::Zero
             })
     })
@@ -1519,11 +1633,28 @@ $pump.Add_Tick({ Invoke-QueuePump })
 
 #endregion
 
-Add-Log "OrclSSDFlash $AppVersion started. Log file: $script:LogFile"
-New-LayoutLegend
-Update-Disks
-if ($RenderPreview -and $PreviewDisk -ge 0) {
-    Select-Disk (@($script:DiskList) | Where-Object Number -eq $PreviewDisk | Select-Object -First 1)
+if (-not $RenderPreview) { Add-Log "OrclSSDFlash $AppVersion started. Log file: $script:LogFile" }
+if ($RenderPreview) {
+    $demoNumber = if ($PreviewDisk -ge 0) { $PreviewDisk } else { 1 }
+    $demoImage = [pscustomobject]@{ Index=1; Label='Windows 11 Home (ARM64)'; Name='Windows 11 Home'; Architecture='arm64'; SizeBytes=22GB; Languages=@('en-US') }
+    $ui.ImagePath.Text = 'D:\Recovery\SurfaceLaptop7_ARM64.zip'
+    $ui.WorkDir.Text = 'D:\Recovery\Work'
+    $ui.Editions.ItemsSource = @($demoImage)
+    $ui.Editions.SelectedIndex = 0
+    $ui.Status.Text = 'Preview with sample data'
+    $script:DiskList = @([pscustomobject]@{
+        Number=$demoNumber; FriendlyName='Example NVMe 2230'; BusType='USB'; PartitionStyle='RAW'; Size=512GB; SizeText='512 GB'
+        SerialNumber='DEMO-001'; Eligible=$true; Status='Available'; IsOffline=$false
+        Parts=@([pscustomobject]@{ Role='free'; Offset=0; Size=512GB; Name='Not initialized' })
+    })
+    Update-Theme
+    Add-Log "Preview - Example NVMe 2230 / 512 GB / USB" "status"
+    Add-Log "Sample layout - EFI / MSR / Windows / Recovery"
+    Select-Disk $script:DiskList[0]
+}
+else {
+    Update-Theme
+    Update-Disks
 }
 Update-LayoutPreview
 Update-Ui
@@ -1533,9 +1664,14 @@ if (-not $RenderPreview) {
 }
 
 if ($RenderPreview) {
+    $window.ShowInTaskbar = $false
+    $window.ShowActivated = $false
+    $window.WindowStartupLocation = "Manual"
+    $window.Left = -30000
     $window.Show()
     $window.UpdateLayout()
-    $w = [int]$window.ActualWidth; $h = [int]$window.ActualHeight
+    $w = [int]$window.Content.ActualWidth
+    $h = [int]$window.Content.ActualHeight
     $bmp = New-Object Windows.Media.Imaging.RenderTargetBitmap $w, $h, 96, 96, ([Windows.Media.PixelFormats]::Pbgra32)
     $bmp.Render($window.Content)
     $enc = New-Object Windows.Media.Imaging.PngBitmapEncoder
