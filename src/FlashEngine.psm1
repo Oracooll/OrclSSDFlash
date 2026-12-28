@@ -10,6 +10,7 @@ Set-StrictMode -Version 2.0
 
 $script:Sink = $null      # ConcurrentQueue[object] when hosted by the GUI
 $script:Control = $null   # synchronized hashtable; .Cancel = $true requests a stop
+$script:OrclProgressState = $null
 $script:LogFile = $null
 
 $script:GptRecovery = 'de94bba4-06d1-4d40-a16a-bfd50179d6ac'
@@ -48,6 +49,11 @@ function Write-OrclEvent {
         [double]$Percent = -1,
         $Data
     )
+    if ($Kind -eq 'progress' -and $script:OrclProgressState) {
+        $metric = Get-OrclDeploymentProgress -State $script:OrclProgressState -Percent $Percent
+        $Percent = $metric.Total
+        $Message += $metric.Label
+    }
     $evt = [pscustomobject]@{ Kind = $Kind; Message = $Message; Percent = $Percent; Data = $Data; Time = Get-Date }
     if ($script:LogFile -and $Message -and $Kind -ne 'progress') {
         $line = '[{0:HH:mm:ss}] {1,-6} {2}' -f $evt.Time, $Kind.ToUpper(), $Message
@@ -1691,7 +1697,9 @@ function Set-OrclBootFiles {
     try {
         Invoke-OrclNative $bcdboot $bcdArgs | Out-Null
     }
+    catch [OperationCanceledException] { throw }
     catch {
+        Test-OrclCancel
         # Typically an x64 host bcdboot refusing an ARM64 image: build the store by hand.
         Write-OrclEvent warn "bcdboot failed ($($_.Exception.Message)). Creating boot files manually with bcdedit."
         New-OrclBootStoreManually -WindowsLetter $WindowsLetter -SystemLetter $SystemLetter -UseBootEx:$UseBootEx
@@ -1728,6 +1736,7 @@ function Set-OrclRecovery {
         New-Item -ItemType Directory -Path $reDir -Force | Out-Null
         Write-OrclEvent cmd "Copy-Item '$winre' '$reDir\winre.wim'"
         Copy-Item -LiteralPath $winre -Destination (Join-Path $reDir 'winre.wim') -Force
+        $ok = Test-OrclRecoveryCopy -Source $winre -Destination (Join-Path $reDir 'winre.wim')
         $r = Invoke-OrclNative (Get-OrclSystemTool 'ReAgentc.exe') "/setreimage /path $reDir /target ${WindowsLetter}:\Windows" -AllowFailure
         if ($r.ExitCode -ne 0) {
             Write-OrclEvent warn 'reagentc could not register WinRE. Windows will still boot; run "reagentc /enable" on the Surface later.'
@@ -1810,10 +1819,18 @@ function Invoke-OrclFlash {
     $started = Get-Date
     $logDir = if ($script:LogFile) { Split-Path -Parent $script:LogFile } else { $null }
     $counter = @{ Step = 0 }
-    $next = { param($title) $counter.Step++; Write-OrclEvent status ('Step {0}/{1}: {2}' -f $counter.Step, $steps, $title); Write-OrclEvent progress $title -Percent 0 }
+    $next = {
+        param($title)
+        $counter.Step++
+        $script:OrclProgressState.Step = $counter.Step
+        $script:OrclProgressState.Started = Get-Date
+        Write-OrclEvent status ('Step {0}/{1}: {2}' -f $counter.Step, $steps, $title)
+        Write-OrclEvent progress $title -Percent 0
+    }
 
     $diskLock = Enter-OrclDiskLock $DiskNumber
     try {
+        $script:OrclProgressState = @{ Step=0; Started=Get-Date; ImageBytes=0 }
         Enter-OrclNoSleep
         . $next 'Preparing recovery image'
         if (-not $source) { $source = Initialize-OrclImageSource -Path $ImagePath -WorkDir $WorkDir }
@@ -1830,6 +1847,7 @@ function Invoke-OrclFlash {
         if (-not $image) { throw "Image index $Index does not exist." }
         $protectedPaths = @($source.SourcePath, $source.ImageFile, $WorkDir, $env:TEMP)
         $disk = Assert-OrclSafeTarget -DiskNumber $DiskNumber -Fingerprint $DiskFingerprint -ProtectedPaths $protectedPaths -AllowVirtual:$AllowVirtual
+        $script:OrclProgressState.ImageBytes = $image.SizeBytes
         $plan = Get-OrclPreflight -Source $source -Image $image -Disk $disk -RequiredArch $RequiredArch -RecoverySizeMB $RecoverySizeMB -UseBootEx:$UseBootEx -Verify:$Verify
         Test-OrclCancel
         if ($DryRun) { return $plan }
@@ -1845,33 +1863,44 @@ function Invoke-OrclFlash {
         Test-OrclCancel
 
         . $next 'Applying Windows image'
+        $null = Assert-OrclVolumeOwner $DiskNumber $letters[1] 3
         Install-OrclImage -Source $source -Index $Index -WindowsLetter $letters[1] -LogDir $logDir -Verify:$Verify
         Test-OrclCancel
 
         . $next 'Writing boot files'
+        $null = Assert-OrclVolumeOwner $DiskNumber $letters[0] 1
+        $null = Assert-OrclVolumeOwner $DiskNumber $letters[1] 3
         $bootArch = Set-OrclBootFiles -WindowsLetter $letters[1] -SystemLetter $letters[0] -UseBootEx:$UseBootEx
         if ($image.Architecture -and $bootArch -ne $image.Architecture -and -not ($bootArch -eq 'x64' -and $image.Architecture -eq 'amd64')) {
             Write-OrclEvent warn "Image reports architecture '$($image.Architecture)' but boot manager is '$bootArch'."
         }
 
         . $next 'Setting up Windows Recovery Environment'
+        Test-OrclCancel
+        $null = Assert-OrclVolumeOwner $DiskNumber $letters[1] 3
+        $null = Assert-OrclVolumeOwner $DiskNumber $letters[2] 4
         $recoveryOk = Set-OrclRecovery -DiskNumber $DiskNumber -WindowsLetter $letters[1] -RecoveryLetter $letters[2]
 
         . $next 'Finalizing disk'
+        $expectedBoot = if ($image.Architecture -eq 'amd64') { 'x64' } else { $image.Architecture }
+        $checks = @(Test-OrclDeployment -DiskNumber $DiskNumber -WindowsLetter $letters[1] -SystemLetter $letters[0] -Architecture $expectedBoot -RecoveryOk:$recoveryOk)
         $offline = Dismount-OrclTarget -DiskNumber $DiskNumber -Letters $letters -TakeOffline:(-not $KeepOnline)
         $letters = $null
         Write-OrclEvent progress 'Done' -Percent 100
-        $succeeded = $true
-        $elapsed = (Get-Date) - $started
-        Write-OrclEvent status ('Finished in {0:hh\:mm\:ss}. Disk {1} is ready for the Surface.' -f $elapsed, $DiskNumber)
-        [pscustomobject]@{
-            DiskNumber   = $DiskNumber
-            Image        = $image.Label
-            BootArch     = $bootArch
-            RecoveryOk   = $recoveryOk
-            TakenOffline = [bool]$offline
-            Elapsed      = $elapsed
+        $reportParams = @{
+            DiskNumber=$DiskNumber
+            Image=$image.Label
+            Verification=$checks
+            Elapsed=((Get-Date) - $started)
+            TakenOffline=[bool]$offline
+            OfflineRequested=(-not $KeepOnline)
+            BootArch=$bootArch
+            RecoveryOk=[bool]$recoveryOk
         }
+        $report = Save-OrclReport @reportParams
+        $succeeded = $report.Status -ne 'Failed'
+        Write-OrclEvent status "Disk $DiskNumber - $($report.Status). Review the deployment report."
+        $report
     }
     finally {
         if ($letters) {
@@ -1887,6 +1916,7 @@ function Invoke-OrclFlash {
                 Write-OrclEvent log "Extracted image kept for retry: $($source.ExtractDir)"
             }
         }
+        $script:OrclProgressState = $null
         $diskLock.Dispose()
         Exit-OrclNoSleep
     }

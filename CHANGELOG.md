@@ -1,3 +1,7 @@
+## 1.8.0
+
+Check the deployed system, boot files and recovery configuration and generate a deployment report.
+
 ## 1.7.0
 
 Validate prerequisites, preview commands and simulate deployment.

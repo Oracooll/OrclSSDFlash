@@ -13,7 +13,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 
-$AppVersion = '1.7.0'
+$AppVersion = '1.8.0'
 # The exe passes the engine source in $OrclModuleText (nothing is read from disk); when run as a
 # plain script during development the module file next to this script is used.
 $ModuleText = if (Get-Variable -Name OrclModuleText -ValueOnly -ErrorAction SilentlyContinue) { $OrclModuleText }
@@ -153,7 +153,7 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
         <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
           <DockPanel>
             <TextBlock x:Name="Elapsed" DockPanel.Dock="Right" Foreground="{DynamicResource HintBrush}"/>
-            <TextBlock x:Name="Status" Text="Ready." FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+            <TextBlock x:Name="Status" Text="Ready." ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
           </DockPanel>
           <ProgressBar x:Name="Progress" Height="10" Margin="0,6,0,0" Minimum="0" Maximum="100" Foreground="#2563EB"/>
         </StackPanel>
@@ -771,13 +771,19 @@ function Complete-Worker {
         $ui.Confirm.Text = ''
         if (-not $outcome.Error -and $outcome.Result) {
             $r = $outcome.Result
-            $offlineWarning = $ui.TakeOffline.IsChecked -and -not $r.TakenOffline
-            $ui.Status.Text = if ($offlineWarning) { "Disk $($r.DiskNumber) written. Offline status unconfirmed." } else { "Disk $($r.DiskNumber) written." }
-            $unplug = if ($r.TakenOffline) { 'Disk offline confirmed. For USB, use Safely Remove Hardware before disconnecting.' } else { 'Offline status unconfirmed. Keep the drive connected until Windows confirms safe removal or shut down the PC.' }
-            $re = if ($r.RecoveryOk) { '' } else { "`n`nNote: Windows Recovery could not be registered. After setup, run 'reagentc /enable' as admin on the Surface." }
-            Show-Message ("Disk write complete.`n`n{0}`n`nNext steps:`n1. Install the SSD in the Surface Laptop (power off, charger unplugged).`n2. Turn it on. Windows setup starts after a few minutes and may restart once or twice.`n3. If it does not boot, open Surface UEFI (hold Volume Up while pressing Power) and check that Secure Boot is enabled and the SSD is listed.{1}" -f $unplug, $re) | Out-Null
+            $ui.Status.Text = "Disk $($r.DiskNumber) - $($r.Status)"
+            $icon = switch ($r.Status) { 'Success' { 'Information' } 'Partial' { 'Warning' } default { 'Error' } }
+            $details = foreach ($check in $r.Checks) {
+                if (-not $check.Passed) { "$($check.Name): $($check.Detail)" }
+            }
+            $notice = if ($r.TakenOffline) { 'Disk offline. Use Safely Remove Hardware for USB.' } else { 'Keep the disk connected until Windows confirms safe removal or shut down the PC.' }
+            $reportNote = if ($r.ReportPath) { "Report: $($r.ReportPath)" } else { 'HTML report not saved. Check the log.' }
+            $summary = (@($ui.Status.Text, ($details -join "`n"), $notice, $reportNote) | Where-Object { $_ }) -join "`n`n"
+            if ($r.Status -eq 'Failed') { $ui.Progress.Value = 0 }
+            Show-Message $summary $icon | Out-Null
         }
         else {
+            $ui.Progress.Value = 0
             $ui.Status.Text = if ($outcome.Error -eq 'Cancelled.') { 'Cancelled. Check the log for incomplete steps.' } else { 'Flash failed. See the log.' }
             if ($outcome.Error -ne 'Cancelled.') {
                 Show-Message "Flashing failed:`n`n$($outcome.Error)`n`nCheck the log before using the disk. If partitioning started, the installation may be incomplete." 'Error' | Out-Null

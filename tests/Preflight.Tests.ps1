@@ -22,6 +22,7 @@ InModuleScope FlashEngine {
             { Test-OrclSplitImage $path } | Should Throw
         }
         It 'exits before partitioning in dry mode' {
+            Mock Enter-OrclDiskLock { [IO.MemoryStream]::new() }
             Mock Assert-OrclAdmin {}
             Mock Enter-OrclNoSleep {}
             Mock Exit-OrclNoSleep {}
@@ -39,7 +40,8 @@ InModuleScope FlashEngine {
 }
 InModuleScope FlashEngine {
     Describe 'Virtual target safeguards' {
-        Mock Assert-OrclAdmin {}
+        Mock Enter-OrclDiskLock { [IO.MemoryStream]::new() }
+            Mock Assert-OrclAdmin {}
         Mock Invoke-OrclDiskpart { throw 'Refusing physical commands' }
         It 'checks backing storage before VHDX creation' {
             Mock Get-Volume { [pscustomobject]@{SizeRemaining=1GB} }
