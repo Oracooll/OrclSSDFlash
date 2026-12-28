@@ -15,8 +15,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Install a Surface Laptop recovery image directly onto an NVMe SSD")]
 [assembly: AssemblyProduct("OrclSSDFlash")]
 [assembly: AssemblyCopyright("OrclSSDFlash")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
 
 namespace OrclSSDFlash
 {
@@ -35,7 +35,7 @@ namespace OrclSSDFlash
                 }
                 else
                 {
-                    code = RunScript(ReadResource("OrclSSDFlash.ps1"), ReadResource("FlashEngine.psm1"), args);
+                    code = RunScript(ReadResource("OrclSSDFlash.ps1"), ReadEngine(), args);
                 }
             }
             catch (Exception ex)
@@ -54,6 +54,17 @@ namespace OrclSSDFlash
             {
                 return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
             }
+        }
+
+        private static string ReadEngine()
+        {
+            string engine = ReadResource("FlashEngine.psm1");
+            var extensions = Assembly.GetExecutingAssembly().GetManifestResourceNames()
+                .Where(name => name.StartsWith("Engine.", StringComparison.Ordinal))
+                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase);
+            int start = engine.IndexOf("# BEGIN ENGINE EXTENSIONS", StringComparison.Ordinal);
+            int end = engine.IndexOf("# END ENGINE EXTENSIONS", StringComparison.Ordinal);
+            return engine.Substring(0, start) + string.Join("\n", extensions.Select(ReadResource)) + "\n" + engine.Substring(end);
         }
 
         private static string ReadResource(string name)

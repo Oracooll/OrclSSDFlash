@@ -1,3 +1,7 @@
+## 1.3.0
+
+Choose a hardware profile, check image architecture and import custom device profiles.
+
 ## 1.2.0
 
 Add system, light and dark themes, responsive layout, expert options, console controls and window preferences.

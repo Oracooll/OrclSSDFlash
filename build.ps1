@@ -16,7 +16,9 @@ $sma = Get-ChildItem (Join-Path $env:WINDIR 'Microsoft.NET\assembly\GAC_MSIL\Sys
 if (-not $sma) { throw 'System.Management.Automation.dll not found in the GAC.' }
 
 # Fail the build on script syntax errors.
-foreach ($f in 'FlashEngine.psm1', 'OrclSSDFlash.ps1') {
+$extensions = @(Get-ChildItem (Join-Path $src 'Engine') -Filter '*.ps1' -File | Sort-Object Name)
+$scripts = @('FlashEngine.psm1','OrclSSDFlash.ps1') + @($extensions | ForEach-Object { "Engine\$($_.Name)" })
+foreach ($f in $scripts) {
     $errors = $null
     [void][Management.Automation.Language.Parser]::ParseFile((Join-Path $src $f), [ref]$null, [ref]$errors)
     if ($errors) { throw "Syntax errors in ${f}:`n$($errors | Out-String)" }
@@ -39,6 +41,9 @@ $cscArgs = @(
     "/resource:$(Join-Path $src 'OrclSSDFlash.ps1'),OrclSSDFlash.ps1",
     (Join-Path $src 'Launcher.cs')
 )
+foreach ($file in $extensions) {
+    $cscArgs += "/resource:$($file.FullName),Engine.$($file.Name)"
+}
 & $csc @cscArgs
 if ($LASTEXITCODE -ne 0) { throw "csc failed with exit code $LASTEXITCODE" }
 Get-Item $out | Select-Object FullName, Length, LastWriteTime

@@ -442,8 +442,6 @@ function ConvertFrom-OrclImageName {
     $arch = ''
     if ($Name -match '(?i)(arm64|aarch64|[_\-.\s]arm[_\-.\s]|snapdragon|_qc_|_sq\d)') { $arch = 'arm64' }
     elseif ($Name -match '(?i)(x64|amd64|intel|_x86)') { $arch = 'x64' }
-    # Surface Laptop 7 and later only ship as ARM64 recovery images.
-    if (-not $arch -and $model -match 'Laptop (7|8)$') { $arch = 'arm64' }
     $build = ''
     if ($Name -match '(?<!\d)(2[0-9]{4})(?!\d)') { $build = $Matches[1] }
     [pscustomobject]@{ Model = $model; Architecture = $arch; Build = $build }
@@ -1715,4 +1713,11 @@ function Invoke-OrclFlash {
 
 #endregion
 
+# BEGIN ENGINE EXTENSIONS
+if ($PSScriptRoot -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'Engine'))) {
+    foreach ($extension in Get-ChildItem (Join-Path $PSScriptRoot 'Engine') -Filter '*.ps1' -File | Sort-Object Name) {
+        . $extension.FullName
+    }
+}
+# END ENGINE EXTENSIONS
 Export-ModuleMember -Function *-Orcl*

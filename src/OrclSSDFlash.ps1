@@ -13,11 +13,17 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 
-$AppVersion = '1.2.0'
+$AppVersion = '1.3.0'
 # The exe passes the engine source in $OrclModuleText (nothing is read from disk); when run as a
 # plain script during development the module file next to this script is used.
 $ModuleText = if (Get-Variable -Name OrclModuleText -ValueOnly -ErrorAction SilentlyContinue) { $OrclModuleText }
-else { [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'FlashEngine.psm1')) }
+else {
+    $engine = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'FlashEngine.psm1'))
+    $parts = foreach ($file in Get-ChildItem (Join-Path $PSScriptRoot 'Engine') -Filter '*.ps1' -File | Sort-Object Name) {
+        [IO.File]::ReadAllText($file.FullName)
+    }
+    $engine.Substring(0,$engine.IndexOf('# BEGIN ENGINE EXTENSIONS')) + ($parts -join "`n") + "`n" + $engine.Substring($engine.IndexOf('# END ENGINE EXTENSIONS'))
+}
 $ImportEngine = 'param($Text) New-Module -Name FlashEngine -ScriptBlock ([scriptblock]::Create($Text)) | Import-Module -Force -Global'
 & ([scriptblock]::Create($ImportEngine)) $ModuleText
 
@@ -617,13 +623,13 @@ function Test-ArchMatch {
     $img = $ui.Editions.SelectedItem
     $need = Get-RequiredArch
     if (-not $img -or -not $need) { return $true }
-    $img.Architecture -eq $need
+    Test-OrclArchitecture $need $img.Architecture
 }
 
 function Show-ImageInfo {
     $img = $ui.Editions.SelectedItem
     if (-not $img) { return }
-    $arch = switch ($img.Architecture) { 'arm64' { 'ARM64 (Snapdragon)' } 'x64' { 'x64 (Intel/AMD)' } default { $img.Architecture } }
+    $arch = switch ($img.Architecture) { 'arm64' { 'ARM64' } 'x64' { 'x64 (Intel/AMD)' } default { $img.Architecture } }
     $lang = if ($img.Languages) { ($img.Languages -join ', ') } else { '' }
     if (Test-ArchMatch) {
         $ui.ImageInfo.Text = '{0} - {1:N1} GB - {2}' -f $arch, ($img.SizeBytes / 1GB), $lang
@@ -1043,7 +1049,7 @@ function Save-Settings {
             $script:Settings.Bounds = @($window.RestoreBounds.Left, $window.RestoreBounds.Top, $window.RestoreBounds.Width, $window.RestoreBounds.Height)
         }
         $script:Settings.WorkDir = $ui.WorkDir.Text.Trim()
-        $script:Settings.DeviceIndex = $ui.DeviceProfile.SelectedIndex
+        $script:Settings.DeviceName = $ui.DeviceProfile.SelectedItem.Content
         $script:Settings.RecoverySize = $ui.RecoverySize.Text.Trim()
         $dir = Split-Path -Parent $script:SettingsPath
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
@@ -1175,7 +1181,7 @@ function Update-MsState {
     if ($key -ne $script:MsProductKey) {
         $script:MsProductKey = $key
         $f.MsProduct.ItemsSource = $products
-        $auto = Select-OrclMsProduct -Products $products -Arch (Get-RequiredArch)
+        $auto = if ($ui.DeviceProfile.SelectedIndex -eq 0) { Select-OrclMsProduct -Products $products -Arch (Get-RequiredArch) }
         $pick = $null
         if ($State.product) { $pick = $products | Where-Object { $_.value -eq $State.product } | Select-Object -First 1 }
         if (-not $pick -and $auto) { $pick = $products | Where-Object { $_.value -eq $auto } | Select-Object -First 1 }
@@ -1277,8 +1283,9 @@ function Add-MatchInfo {
         $match = if (-not $i.Valid) { 'Not usable' }
         elseif (-not $need) { 'OK' }
         elseif (-not $i.Architecture) { 'Check arch' }
-        elseif ($i.Architecture -eq $need) { 'Match' }
-        else { 'Wrong arch' }
+        elseif (-not (Test-OrclArchitecture $need $i.Architecture)) { 'Wrong arch' }
+        elseif (-not $i.Model -or -not $ui.DeviceProfile.SelectedItem.Content.StartsWith($i.Model + ' (', [StringComparison]::OrdinalIgnoreCase)) { 'Check model' }
+        else { 'Match' }
         $i | Add-Member -Force -NotePropertyName MatchText -NotePropertyValue $match
         $i | Add-Member -Force -NotePropertyName Usable -NotePropertyValue ($i.Valid -and $match -ne 'Wrong arch')
         $i | Add-Member -Force -NotePropertyName SizeText -NotePropertyValue ('{0:N1} GB' -f ($i.SizeBytes / 1GB))
@@ -1346,7 +1353,7 @@ function Show-Finder {
         })
     $f.MsCancelDownload.Add_Click({ $script:MsSync.Commands.Enqueue(@{ Name = 'cancel-download' }) })
     $f.SerialHelp.Add_MouseLeftButtonUp({
-            Show-Message ("Finding the serial number of a Surface Laptop 7`n`n" +
+            Show-Message ("Finding the Surface serial number`n`n" +
                 "- Printed on the underside of the laptop (small text near the hinge).`n" +
                 "- Works without an SSD: open Surface UEFI - hold Volume Up, press and release Power, keep holding Volume Up until the UEFI screen appears - then look under PC information.`n" +
                 "- On the original box label.`n`nThe serial is 12 characters, letters and numbers.") | Out-Null
@@ -1464,9 +1471,32 @@ $ui.Expert.Add_Click({ Update-ExpertMode })
 $ui.Expert.IsEnabled = -not $script:Busy
 
 $ui.WorkDir.Text = if ($script:Settings.WorkDir) { [string]$script:Settings.WorkDir } else { Get-OrclDefaultWorkDir }
-if ($null -ne $script:Settings.DeviceIndex -and [int]$script:Settings.DeviceIndex -lt $ui.DeviceProfile.Items.Count) {
-    $ui.DeviceProfile.SelectedIndex = [int]$script:Settings.DeviceIndex
+$catalogPath = Join-Path (Get-OrclAppDataDir) 'devices.json'
+try { $profiles = if ($RenderPreview) { @(Read-OrclDeviceCatalog) } else { @(Read-OrclDeviceCatalog $catalogPath) } }
+catch {
+    Add-Log "Invalid devices.json: $($_.Exception.Message)" 'warn'
+    $profiles = @(Read-OrclDeviceCatalog)
 }
+$ui.DeviceProfile.Items.Clear()
+foreach ($profile in $profiles) {
+    $item = New-Object Windows.Controls.ComboBoxItem
+    $item.Content = $profile.Content
+    $item.Tag = $profile.Tag
+    $item.ToolTip = $profile.ToolTip
+    [void]$ui.DeviceProfile.Items.Add($item)
+}
+$other = New-Object Windows.Controls.ComboBoxItem
+$other.Content = 'Other Surface model (no architecture check)'
+$other.Tag = ''
+[void]$ui.DeviceProfile.Items.Add($other)
+$ui.DeviceProfile.SelectedIndex = 0
+if ($script:Settings.DeviceName) {
+    foreach ($item in $ui.DeviceProfile.Items) {
+        if ($item.Content -eq $script:Settings.DeviceName) { $ui.DeviceProfile.SelectedItem = $item }
+    }
+}
+elseif ([string]$script:Settings.DeviceIndex -eq '1') { $ui.DeviceProfile.SelectedItem = $other }
+
 if ($ui.Expert.IsChecked -and $script:Settings.RecoverySize) { $ui.RecoverySize.Text = [string]$script:Settings.RecoverySize }
 Update-WorkFree
 
@@ -1501,7 +1531,13 @@ $ui.ImagePath.Add_TextChanged({
     })
 $ui.WorkDir.Add_TextChanged({ $ui.Confirm.Text = ''; Update-WorkFree; Update-Ui })
 $ui.Editions.Add_SelectionChanged({ $ui.Confirm.Text = ''; Show-ImageInfo; Update-Ui; Update-LayoutPreview })
-$ui.DeviceProfile.Add_SelectionChanged({ $ui.Confirm.Text = ''; Show-ImageInfo; Update-Ui })
+$ui.DeviceProfile.ToolTip = $ui.DeviceProfile.SelectedItem.ToolTip
+$ui.DeviceProfile.Add_SelectionChanged({
+        $ui.DeviceProfile.ToolTip = $ui.DeviceProfile.SelectedItem.ToolTip
+        $ui.Confirm.Text = ''
+        Show-ImageInfo
+        Update-Ui
+    })
 
 $ui.Confirm.Add_TextChanged({ Update-Ui })
 $ui.RecoverySize.Add_TextChanged({ $ui.Confirm.Text = ''; Update-Ui; Update-LayoutPreview })
@@ -1577,14 +1613,14 @@ $ui.OpenLogs.Add_Click({
 $ui.GetImage.Add_Click({ Show-Finder })
 $ui.Help.Add_Click({
         Show-Message ("How to use OrclSSDFlash`n`n" +
-            "1. Download the Surface Laptop 7 recovery image from Microsoft (needs a device serial number). Keep it as a .zip.`n" +
-            "2. Put the M.2 2230 NVMe SSD in a USB NVMe enclosure (or a free M.2 slot) and connect it.`n" +
+            "1. Download the matching Surface recovery image from Microsoft (needs a device serial number). Keep it as a .zip.`n" +
+            "2. Put the compatible NVMe SSD in a USB NVMe enclosure (or a free M.2 slot) and connect it.`n" +
             "3. Pick the .zip, click Load image, select the SSD, type ERASE and click Erase and Flash SSD.`n" +
-            "4. When done, install the SSD in the Surface Laptop 7 and power on. Windows setup starts on first boot.`n`n" +
+            "4. When done, install the SSD in your Surface and power on. Windows setup starts on first boot.`n`n" +
             "To flash several SSDs, keep the app open: the loaded image is reused, so just plug in the next SSD, select it and flash again.`n`n" +
             "Notes`n" +
-            "- Surface Laptop 7 is ARM64 (Snapdragon X). With that device selected, x64 images are refused.`n" +
-            "- Any capacity of M.2 2230 NVMe SSD of 128 GB or more works; 256 GB+ is recommended.`n" +
+            "- Check the exact Surface model and processor. Several Surface models ship in ARM64 and x64 variants.`n" +
+            "- Check the service guide for SSD compatibility. Hover over the selected model for details.`n" +
             "- The disk running this PC's Windows can never be selected.`n" +
             "- Logs: $(Split-Path -Parent $script:LogFile)") | Out-Null
     })

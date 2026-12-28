@@ -155,7 +155,7 @@ The operation completed successfully.
             $r.Architecture | Should Be 'arm64'
             $r.Build | Should Be '26100'
             (ConvertFrom-OrclImageName 'SurfaceLaptop5_Intel_Win11_22621.zip').Architecture | Should Be 'x64'
-            (ConvertFrom-OrclImageName 'SurfaceLaptop7_Win11_26100.zip').Architecture | Should Be 'arm64'
+            (ConvertFrom-OrclImageName 'SurfaceLaptop7_Win11_26100.zip').Architecture | Should BeNullOrEmpty
         }
     }
 

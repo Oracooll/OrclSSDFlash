@@ -84,3 +84,16 @@ For a safe end-to-end test without a real SSD, create a VHDX (Disk Management ->
 
 Not affiliated with or endorsed by Microsoft. Surface and Windows are trademarks of Microsoft Corporation.
 Recovery images are downloaded from Microsoft by the user, under Microsoft's terms.
+
+## Device profiles
+
+The profile checks CPU architecture. Confirm the exact model and serial with Microsoft before flashing.
+Hardware boot tests are pending. Surface Go tablets with soldered storage cannot use this SSD workflow.
+See [Microsoft service guides](https://learn.microsoft.com/en-us/surface/surface-service-and-repair) for the applicable replacement procedure.
+To extend the list independently, save a UTF-8 array in `%LOCALAPPDATA%\OrclSSDFlash\devices.json` and restart:
+
+```json
+[{"Name":"My Surface","Architecture":"arm64"}]
+```
+
+Use `arm64` or `x64`. Hover over a profile for storage notes.
