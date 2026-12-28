@@ -1,3 +1,7 @@
+## 1.4.0
+
+Improve download handling, archive validation and browser fallback.
+
 ## 1.3.0
 
 Choose a hardware profile, check image architecture and import custom device profiles.

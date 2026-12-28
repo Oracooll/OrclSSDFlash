@@ -945,6 +945,157 @@ function Get-OrclSafeFileName {
 
 # Long-running session: Edge window + command loop. Commands arrive through
 # $script:Control.Commands (ConcurrentQueue of @{ Name; ... }).
+function Write-OrclDownloadState {
+    param([hashtable]$Transfer, [long]$Received, [long]$Total, [string]$State, [switch]$CanPause)
+    $now = [datetime]::UtcNow
+    if (-not $Transfer['Tick'] -or $State -eq 'paused') {
+        $Transfer.Tick = $now
+        $Transfer.Bytes = $Received
+        $Transfer.Speed = 0.0
+    }
+    $seconds = ($now - $Transfer.Tick).TotalSeconds
+    if ($seconds -ge 1) {
+        $Transfer.Speed = [math]::Max(0.0, ($Received - $Transfer.Bytes) / $seconds)
+        $Transfer.Bytes = $Received
+        $Transfer.Tick = $now
+    }
+    $eta = -1
+    if ($Transfer.Speed -gt 0 -and $Total -gt $Received) {
+        $eta = [math]::Ceiling(($Total - $Received) / $Transfer.Speed)
+    }
+    Write-OrclEvent data 'ms-download' -Data ([pscustomobject]@{
+        Name = $Transfer.Name; Received = $Received; Total = $Total; State = $State
+        CanPause = [bool]$CanPause; SpeedBps = $Transfer.Speed; EtaSeconds = $eta
+    })
+}
+
+function Test-OrclDownloadCancel {
+    Test-OrclCancel
+    if ($script:Control -and $script:Control.Commands) {
+        $next = $null
+        if ($script:Control.Commands.TryPeek([ref]$next) -and $next.Name -eq 'cancel-download') {
+            [void]$script:Control.Commands.TryDequeue([ref]$next)
+            throw [OperationCanceledException]::new('Download cancelled.')
+        }
+    }
+}
+
+function Get-OrclVerifiedDownload {
+    param([string]$Path, [string]$ExpectedHash)
+    $bytes = New-Object byte[] (1MB)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        while (($count = $stream.Read($bytes, 0, $bytes.Length)) -gt 0) {
+            Test-OrclDownloadCancel
+            [void]$sha.TransformBlock($bytes, 0, $count, $null, 0)
+        }
+        [void]$sha.TransformFinalBlock($bytes, 0, 0)
+        $digest = [BitConverter]::ToString($sha.Hash).Replace('-', '')
+        if ($ExpectedHash -and $digest -ne $ExpectedHash) { throw 'SHA-256 mismatch. The image was not accepted.' }
+        $entries = @(Find-OrclZipImageEntry -ZipPath $Path)
+        if (-not ($entries | Where-Object Name -Match '^install\.(swm|esd|wim)$')) { throw 'Missing primary install image.' }
+        $archive = [IO.Compression.ZipFile]::OpenRead($Path)
+        try {
+            foreach ($entry in $archive.Entries) {
+                Test-OrclDownloadCancel
+                $reader = $entry.Open()
+                try {
+                    $length = [long]0
+                    while (($count = $reader.Read($bytes, 0, $bytes.Length)) -gt 0) {
+                        Test-OrclDownloadCancel
+                        $length += $count
+                        if ($length -gt $entry.Length) { throw 'ZIP length mismatch.' }
+                    }
+                    if ($length -ne $entry.Length) { throw 'Incomplete ZIP entry.' }
+                }
+                finally { $reader.Dispose() }
+            }
+        }
+        finally { $archive.Dispose() }
+        $digest
+    }
+    finally { $sha.Dispose(); $stream.Dispose() }
+}
+
+function Complete-OrclDownload {
+    param([string]$Path, [string]$Directory, [hashtable]$Transfer)
+    $length = (Get-Item -LiteralPath $Path -ErrorAction Stop).Length
+    Write-OrclDownloadState $Transfer $length $length 'verifying'
+    $digest = Get-OrclVerifiedDownload $Path $Transfer.ExpectedHash
+    Write-OrclEvent log "Recovery ZIP SHA-256: $digest"
+    $name = Get-OrclSafeFileName $Transfer.Name -Fallback "$([guid]::NewGuid()).zip"
+    $final = Join-Path $Directory $name
+    if ([IO.File]::Exists($final)) {
+        if ((Get-FileHash -LiteralPath $final -Algorithm SHA256 -ErrorAction Stop).Hash -eq $digest) {
+            [IO.File]::Delete($Path)
+            return $final
+        }
+        $final = Join-Path $Directory ("{0}-{1}.zip" -f [IO.Path]::GetFileNameWithoutExtension($name), [guid]::NewGuid())
+    }
+    [IO.File]::Move($Path, $final)
+    $final
+}
+
+# BITS handles transient interruptions and byte ranges. Some recovery URLs require
+# the signed-in Edge session, so a failed transport returns control to Edge.
+function Receive-OrclBitsImage {
+    param([uri]$Uri, [string]$Directory, [hashtable]$Transfer)
+    $tmp = Join-Path $Directory "$([guid]::NewGuid()).part"
+    $job = $null
+    try {
+        try {
+            $job = Start-BitsTransfer -Source $Uri.AbsoluteUri -Destination $tmp -Asynchronous -Priority Foreground -DisplayName 'OrclSSDFlash recovery image' -RetryInterval 60 -RetryTimeout 240 -ErrorAction Stop
+            $spaceChecked = $false
+            while ($true) {
+                Test-OrclDownloadCancel
+                $job = Get-BitsTransfer -JobId $job.JobId -ErrorAction Stop
+                if ($job.JobState -eq 'Transferred') {
+                    Complete-BitsTransfer -BitsJob $job -ErrorAction Stop
+                    $job = $null
+                    break
+                }
+                if ($job.JobState -in 'Error','Cancelled','Acknowledged') { throw 'Transfer unavailable.' }
+                $total = if ([decimal]$job.BytesTotal -gt [long]::MaxValue) { 0 } else { [long]$job.BytesTotal }
+                if (-not $spaceChecked -and $total -gt 0 -and $Directory -match '^[a-z]:') {
+                    $spaceChecked = $true
+                    $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($Directory))
+                    if ($drive.AvailableFreeSpace -lt ($total - [long]$job.BytesTransferred + 1GB)) {
+                        throw [IO.IOException]::new('Insufficient download space.')
+                    }
+                }
+                $paused = $job.JobState -eq 'Suspended'
+                $state = if ($paused) { 'paused' } else { 'inProgress' }
+                Write-OrclDownloadState $Transfer $job.BytesTransferred $total $state -CanPause
+                $action = $null
+                while ($script:Control.Commands.TryDequeue([ref]$action)) {
+                    switch ($action.Name) {
+                        'pause-download' { if (-not $paused) { Suspend-BitsTransfer -BitsJob $job -ErrorAction Stop | Out-Null } }
+                        'resume-download' { if ($paused) { Resume-BitsTransfer -BitsJob $job -Asynchronous -ErrorAction Stop | Out-Null } }
+                        'cancel-download' { throw [OperationCanceledException]::new('Download cancelled.') }
+                    }
+                }
+                Start-Sleep -Milliseconds 500
+            }
+        }
+        catch [OperationCanceledException] { throw }
+        catch [IO.IOException] { throw }
+        catch { Write-OrclEvent log 'Resumable download unavailable. Switching to Edge.'; return }
+        # A sign-in page can arrive with HTTP 200 instead of an archive.
+        $file = [IO.File]::OpenRead($tmp)
+        try { if ($file.ReadByte() -ne 80 -or $file.ReadByte() -ne 75) { return } }
+        finally { $file.Dispose() }
+        Complete-OrclDownload $tmp $Directory $Transfer
+    }
+    finally {
+        if ($job) { Remove-BitsTransfer -BitsJob $job -Confirm:$false -ErrorAction SilentlyContinue }
+        if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
+    }
+}
+
+
+# Long-running session: Edge window + command loop. Commands arrive through
+# $script:Control.Commands (ConcurrentQueue of @{ Name; ... }).
 function Invoke-OrclMsSession {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$DownloadDir)
@@ -953,6 +1104,7 @@ function Invoke-OrclMsSession {
     Write-OrclEvent status 'Opening Microsoft recovery image page in Edge'
     $s = Start-OrclEdgeSession
     $downloads = @{}
+    $expectedHash = ''
     $expectUntil = [datetime]::MinValue
     $knownLinks = @()
     $closeAfter = $false
@@ -971,14 +1123,34 @@ function Invoke-OrclMsSession {
                 try {
                     switch ($cmd.Name) {
                         'search' {
-                            Write-OrclEvent cmd "Search Microsoft: product '$($cmd.ProductText)', serial $($cmd.Serial)"
+                            Write-OrclEvent cmd "Search Microsoft: product '$($cmd.ProductText)', serial withheld"
                             Invoke-OrclMsSearch -Page $s.Page -ProductValue $cmd.ProductValue -Serial $cmd.Serial
                             $lastPoll = [datetime]::MinValue
                         }
                         'download' {
                             if ($knownLinks -notcontains $cmd.Url) { throw 'That download link is no longer on the Microsoft page. Search again.' }
+                            $expectedHash = ([string]$cmd['ExpectedHash']).Trim()
+                            if ($expectedHash -and $expectedHash -notmatch '^[a-f0-9]{64}$') { throw 'Enter a 64-digit SHA-256 checksum.' }
+                            $uri = [uri]$cmd.Url
+                            if ($uri.Scheme -ne 'https') { throw 'The recovery URL must use HTTPS.' }
+                            $fileName = [uri]::UnescapeDataString([IO.Path]::GetFileName($uri.AbsolutePath))
+                            if ($uri.Host -match '(^|\.)microsoft\.com$') {
+                                $transfer = @{ Name = Get-OrclSafeFileName $fileName -Fallback "$([guid]::NewGuid()).zip"; ExpectedHash = $expectedHash }
+                                $existing = Join-Path $DownloadDir $transfer.Name
+                                if ($expectedHash -and [IO.File]::Exists($existing) -and (Get-FileHash -LiteralPath $existing -Algorithm SHA256).Hash -eq $expectedHash) {
+                                    [void](Get-OrclVerifiedDownload $existing $expectedHash)
+                                    $final = $existing
+                                }
+                                else { $final = Receive-OrclBitsImage $uri $DownloadDir $transfer }
+                                if ($final) {
+                                    Write-OrclEvent data 'ms-downloaded' -Data $final
+                                    $closeAfter = $true
+                                    $endReason = 'Download verified.'
+                                    break
+                                }
+                            }
                             $expectUntil = (Get-Date).AddSeconds(120)
-                            Write-OrclEvent cmd "Download $($cmd.Url)"
+                            Write-OrclEvent cmd 'Download via Microsoft Edge'
                             $js = "(u => { const a = document.createElement('a'); a.href = u; a.rel = 'noopener'; document.body.appendChild(a); a.click(); a.remove(); return 'ok'; })($(ConvertTo-OrclJsString $cmd.Url))"
                             [void](Invoke-OrclPageScript $s.Page $js)
                         }
@@ -996,6 +1168,11 @@ function Invoke-OrclMsSession {
                 catch { Write-OrclEvent warn $_.Exception.Message; Write-OrclEvent data 'ms-error' -Data $_.Exception.Message }
             }
 
+            if ($closeAfter) { break }
+            if ($expectUntil -ne [datetime]::MinValue -and (Get-Date) -gt $expectUntil) {
+                $expectUntil = [datetime]::MinValue
+                Write-OrclEvent data 'ms-error' -Data 'The download did not start. Search again or open the recovery site in your browser.'
+            }
             $s.Browser.Pump()
             $raw = $null
             while ($s.Browser.Events.TryDequeue([ref]$raw)) {
@@ -1009,7 +1186,7 @@ function Invoke-OrclMsSession {
                     }
                     $expectUntil = [datetime]::MinValue
                     $safe = Get-OrclSafeFileName $ev.params.suggestedFilename -Fallback "$($ev.params.guid).zip"
-                    $downloads[$ev.params.guid] = @{ Name = $safe; Url = $ev.params.url; State = 'inProgress'; Checked = $false }
+                    $downloads[$ev.params.guid] = @{ Name = $safe; Url = $ev.params.url; State = 'inProgress'; Checked = $false; ExpectedHash = $expectedHash }
                     Write-OrclEvent log "Download started: $safe"
                 }
                 elseif ($ev.method -eq 'Browser.downloadProgress') {
@@ -1027,21 +1204,18 @@ function Invoke-OrclMsSession {
                             continue
                         }
                     }
-                    Write-OrclEvent data 'ms-download' -Data ([pscustomobject]@{ Name = $d.Name; Received = [long]$p.receivedBytes; Total = [long]$p.totalBytes; State = $p.state })
+                    if ($p.state -ne 'completed') { Write-OrclDownloadState $d $p.receivedBytes $p.totalBytes $p.state }
                     if ($p.state -eq 'completed') {
                         try {
                             $tmp = Join-Path $DownloadDir $p.guid
-                            $final = [IO.Path]::GetFullPath((Join-Path $DownloadDir $d.Name))
-                            if ((Split-Path -Parent $final) -ne [IO.Path]::GetFullPath($DownloadDir).TrimEnd('\')) { throw "Unsafe file name '$($d.Name)'." }
-                            if (Test-Path -LiteralPath $final -PathType Leaf) { Remove-Item -LiteralPath $final -Force }
-                            Move-Item -LiteralPath $tmp -Destination $final
-                            [void](Find-OrclZipImageEntry -ZipPath $final)
+                            $final = Complete-OrclDownload $tmp $DownloadDir $d
                             Write-OrclEvent status "Downloaded $final"
                             Write-OrclEvent data 'ms-downloaded' -Data $final
                             $closeAfter = $true
                             $endReason = 'Download finished; Microsoft window closed.'
                         }
                         catch { Write-OrclEvent data 'ms-error' -Data "Download finished but could not be used: $($_.Exception.Message)" }
+                        finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
                     }
                     elseif ($p.state -eq 'canceled') {
                         Remove-Item -LiteralPath (Join-Path $DownloadDir $p.guid) -Force -ErrorAction SilentlyContinue

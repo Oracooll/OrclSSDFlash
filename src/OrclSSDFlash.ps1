@@ -13,7 +13,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 
-$AppVersion = '1.3.0'
+$AppVersion = '1.4.0'
 # The exe passes the engine source in $OrclModuleText (nothing is read from disk); when run as a
 # plain script during development the module file next to this script is used.
 $ModuleText = if (Get-Variable -Name OrclModuleText -ValueOnly -ErrorAction SilentlyContinue) { $OrclModuleText }
@@ -372,10 +372,15 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
             </GridView>
           </ListView.View>
         </ListView>
-        <DockPanel Margin="100,8,0,0">
+        <DockPanel Margin="0,6,0,0">
+          <Button x:Name="OfficialPage" DockPanel.Dock="Right" Content="Open Microsoft in browser"/>
+          <TextBlock Text="SHA-256 (optional)" VerticalAlignment="Center" Margin="0,0,8,0"/>
+          <TextBox x:Name="ExpectedHash" AutomationProperties.Name="Optional trusted SHA-256 checksum" ToolTip="Paste a trusted SHA-256 checksum for this ZIP."/>
+        </DockPanel>
+        <DockPanel Margin="0,8,0,0">
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
             <Button x:Name="MsDownload" Content="Download selected" FontWeight="SemiBold" IsEnabled="False"/>
-            <Button x:Name="MsCancelDownload" Content="Cancel download" Visibility="Collapsed"/>
+            <Button x:Name="PauseDownload" Content="Pause" Visibility="Collapsed"/><Button x:Name="MsCancelDownload" Content="Cancel download" Visibility="Collapsed"/>
           </StackPanel>
           <StackPanel VerticalAlignment="Center">
             <TextBlock x:Name="MsProgressText" Foreground="{DynamicResource HintBrush}" TextTrimming="CharacterEllipsis"/>
@@ -1119,6 +1124,9 @@ function Update-FinderUi {
     $serialOk = $f.Serial.Text.Trim() -match '^[A-Za-z0-9]{8,20}$'
     $f.MsSearch.IsEnabled = $ready -and $f.MsProduct.SelectedItem -and $serialOk -and -not $script:MsDownloading
     $f.MsDownload.IsEnabled = $connected -and $f.MsResults.SelectedItem -and -not $script:MsDownloading
+    $f.MsForget.IsEnabled = -not $script:MsDownloading
+    $f.ExpectedHash.IsEnabled = -not $script:MsDownloading
+    if (-not $script:MsDownloading) { $f.PauseDownload.Visibility = 'Collapsed' }
     $f.MsCancelDownload.Visibility = if ($script:MsDownloading) { 'Visible' } else { 'Collapsed' }
     $f.ScanProgress.Visibility = if ($script:ScanWorker) { 'Visible' } else { 'Collapsed' }
     $f.ScanStatus.Text = if ($script:ScanWorker) { 'Searching drives...' } else { '{0} found' -f @($script:LocalImages).Count }
@@ -1202,12 +1210,33 @@ function Invoke-DataEvent {
     param($Evt)
     switch ($Evt.Message) {
         'ms-state' { Update-MsState $Evt.Data }
-        'ms-error' { Show-MsMessage ([string]$Evt.Data); Add-Log ([string]$Evt.Data) 'warn' }
+        'ms-error' {
+            $script:MsDownloading = $false
+            $script:TransferEvent = $null
+            if ($script:Finder) {
+                $script:Finder.ui.MsProgress.Visibility = 'Collapsed'
+                $script:Finder.ui.MsProgressText.Text = ''
+            }
+            if (-not $script:Busy) {
+                $ui.Status.Text = [string]$Evt.Data
+                $ui.Progress.Value = 0
+            }
+            Update-FinderUi
+            Show-MsMessage ([string]$Evt.Data)
+            Add-Log ([string]$Evt.Data) 'warn'
+        }
         'ms-download' {
             $d = $Evt.Data
-            $script:MsDownloading = $d.State -eq 'inProgress'
-            $pct = if ($d.Total -gt 0) { 100.0 * $d.Received / $d.Total } else { 0 }
+            $script:MsDownloading = $d.State -in 'inProgress','paused','verifying'
+            $script:TransferEvent = if ($script:MsDownloading) { $Evt }
+            $pct = if ($d.Total -gt 0) { [math]::Min(100.0, [math]::Max(0.0, 100.0 * $d.Received / $d.Total)) } else { 0 }
             $text = 'Downloading {0}: {1:N1} of {2:N1} GB' -f $d.Name, ($d.Received / 1GB), ($d.Total / 1GB)
+            if ($d.State -eq 'paused') { $text = 'Paused - resume when ready.' }
+            if ($d.State -eq 'verifying') { $text = 'Checking ZIP and calculating SHA-256...' }
+            if ($d.State -eq 'inProgress' -and $d.SpeedBps -gt 0) {
+                $text = '{0:N1}/{1:N1} GB | {2:N1} MB/s' -f ($d.Received/1GB), ($d.Total/1GB), ($d.SpeedBps/1MB)
+                if ($d.EtaSeconds -ge 0) { $text += ' | {0:N0} min left' -f [math]::Ceiling($d.EtaSeconds/60) }
+            }
             if ($d.State -eq 'completed') { $text = "Downloaded $($d.Name)" }
             if ($d.State -eq 'canceled') { $text = 'Download cancelled.' }
             if ($d.State -eq 'inProgress') { Set-ConsoleProgress "Downloading $($d.Name)" $pct }
@@ -1218,7 +1247,9 @@ function Invoke-DataEvent {
             if ($script:Finder) {
                 $f = $script:Finder.ui
                 $f.MsProgressText.Text = $text
-                $f.MsProgress.Visibility = if ($d.State -eq 'inProgress') { 'Visible' } else { 'Collapsed' }
+                $f.PauseDownload.Content = if ($d.State -eq 'paused') { 'Resume' } else { 'Pause' }
+                $f.PauseDownload.Visibility = if ($d.CanPause -and $d.State -in 'inProgress','paused') { 'Visible' } else { 'Collapsed' }
+                $f.MsProgress.Visibility = if ($script:MsDownloading) { 'Visible' } else { 'Collapsed' }
                 $f.MsProgress.Value = $pct
             }
             Update-FinderUi
@@ -1343,12 +1374,26 @@ function Show-Finder {
             $script:Finder.ui.MsProgressText.Text = 'Searching Microsoft...'
             $script:MsSync.Commands.Enqueue(@{ Name = 'search'; ProductValue = $p.value; ProductText = $p.text; Serial = $serial })
         })
+    $f.OfficialPage.Add_Click({
+            Start-Process 'https://support.microsoft.com/en-us/surface-recovery-image'
+        })
+    $f.PauseDownload.Add_Click({
+            $command = if ($script:Finder.ui.PauseDownload.Content -eq 'Resume') { 'resume-download' } else { 'pause-download' }
+            $script:MsSync.Commands.Enqueue(@{ Name = $command })
+        })
     $f.MsDownload.Add_Click({
+            $expected = $script:Finder.ui.ExpectedHash.Text.Trim()
+            if ($expected -and $expected -notmatch '^[a-fA-F0-9]{64}$') {
+                Show-Message 'Enter 64 hexadecimal digits or leave SHA-256 empty.' 'Warning' | Out-Null
+                return
+            }
             $link = $script:Finder.ui.MsResults.SelectedItem
             if (-not $link) { return }
+            $script:TransferEvent = $null
+            Show-MsMessage ''
             $script:MsDownloading = $true
             $script:Finder.ui.MsProgressText.Text = "Starting download: $($link.text)"
-            $script:MsSync.Commands.Enqueue(@{ Name = 'download'; Url = $link.href })
+            $script:MsSync.Commands.Enqueue(@{ Name = 'download'; Url = $link.href; ExpectedHash = $expected })
             Update-FinderUi
         })
     $f.MsCancelDownload.Add_Click({ $script:MsSync.Commands.Enqueue(@{ Name = 'cancel-download' }) })
@@ -1379,6 +1424,7 @@ function Show-Finder {
     $f.Results.ItemsSource = @(Add-MatchInfo $script:LocalImages)
     if (-not $script:LocalImages -and -not $script:ScanWorker) { Start-LocalScan }
     if ($script:MsState) { Update-MsState $script:MsState }
+    if ($script:MsDownloading -and $script:TransferEvent) { Invoke-DataEvent $script:TransferEvent }
     Update-FinderUi
     try { [void]$fw.ShowDialog() }
     finally {
