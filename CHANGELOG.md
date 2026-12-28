@@ -1,3 +1,18 @@
+## 2.0.0
+
+Add language selection, first-run guidance, release checks, documentation and automated builds.
+
+### Final review
+
+- Rechecked target identity at write, repair, dismount and cleanup boundaries. Duplicate disk identities stop selection.
+- Isolated extraction folders per archive. Cleanup only removes tracked installation files.
+- Fixed background worker failures, cancellation, stale confirmations and concurrent download handling.
+- Checked EN/BG layouts, packaged resources and screenshots using sample data.
+- Checked GitHub asset digests, temporary-file cleanup and update origins.
+- Exercised simulated deployments, including offline refusal, disk replacement and recovery verification.
+
+Physical SSD deployment, first boot and a signed-in Microsoft transfer remain hardware or account checks.
+
 ## 1.9.0
 
 Add deployment history, profile management, diagnostics and offline servicing tools.

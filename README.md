@@ -1,89 +1,76 @@
-# OrclSSDFlash
+# OrclSSDFlash 2.0
 
-Installs a Microsoft Surface recovery image directly onto an M.2 NVMe SSD connected to a
-Windows PC, so the SSD can go straight into an SSD-less Surface Laptop and boot to Windows setup.
-Primary target: **Surface Laptop 7 (Snapdragon X, ARM64)** with an **M.2 2230 NVMe** SSD.
+Prepare an NVMe SSD on a Windows PC for installation in a compatible Microsoft Surface.
+The primary target is Surface Laptop 7 (Snapdragon X, ARM64). The app applies the Windows
+image from recovery media and configures a GPT disk for UEFI boot. It does not replay
+manufacturer-specific recovery scripts. Physical first boot remains unverified.
 
-> [!WARNING]
-> This tool **erases the disk you select**. The disk running Windows is locked, but every other disk can be wiped.
-> Check the model and serial in the confirmation dialog. Use at your own risk. See [LICENSE](LICENSE).
+[Download the portable EXE](https://github.com/Oracooll/OrclSSDFlash/releases/latest/download/OrclSSDFlash.exe) · [SHA-256](https://github.com/Oracooll/OrclSSDFlash/releases/latest/download/SHA256SUMS.txt) · [Release history](CHANGELOG.md)
 
-## Download and run
+> **Flashing permanently erases the selected disk.** Back up its contents first.
+> Confirm its model, size, serial number and partition map before typing `ERASE`.
+> A dry run performs preliminary checks. It cannot guarantee that the hardware will boot.
 
-Get `OrclSSDFlash.exe` from [Releases](../../releases). It's a single file that needs no install and asks for
-administrator rights (needed to write disks). It needs Windows 10/11 with Windows PowerShell 5.1 and .NET Framework 4.x (both built in).
-It runs natively on x64 and ARM64 PCs.
+## Quick start
 
-1. **Find / Download...**
-   - *Search Microsoft servers*: click **Sign in to Microsoft**. A Microsoft Edge window opens on
-     Microsoft's recovery-image page; sign in there with your Microsoft account. That window runs without
-     admin rights, and the app never sees your password. The product list is read from Microsoft, with
-     Surface Laptop 7 pre-selected. Enter the device serial, click **Search**, select a result and click
-     **Download selected**. The download lands in the work folder and is loaded automatically.
-   - *Recovery images on this PC*: ZIPs, extracted folders and recovery USB drives found on this PC.
-2. **Load image** reads the image (and extracts it from the ZIP into the work folder, ~15-20 GB).
-3. **Target SSD**: every disk is drawn as a Disk Management-style schematic of its current partitions.
-   Click the SSD to select it. A second schematic shows the layout **after flashing**. Locked disks are greyed out.
-4. Type `ERASE` and click **Erase and Flash SSD**.
-5. When it's done, put the SSD in the Surface Laptop and power on. Windows setup starts on first boot.
+1. Use Windows 10 or 11 with Windows PowerShell 5.1 and .NET Framework 4.x. The unsigned executable requires administrator rights. Compare `Get-FileHash .\OrclSSDFlash.exe` to the release checksum.
+2. Select the exact model and processor. Get the correct [Microsoft recovery image](https://support.microsoft.com/en-us/surface-recovery-image) with the serial number. You can also use the app's Edge sign-in, or open a local ZIP, folder, WIM, ESD or SWM set.
+3. Choose a work folder with space for the extracted image and click **Load image**. Check the edition and architecture. Keep the work folder and source off the target disk.
+4. Connect the SSD, choose its row and compare the current layout with the preview. **Health** displays counters exposed by the device and USB bridge. Its optional read check samples three areas.
+5. Click **Dry run** and review the plan. To rehearse on a disposable disk, enable **Expert**, create a 64 GB expandable test VHDX, then explicitly select that virtual disk. Reserve enough space for its full contents. Detach it in Disk Management when finished.
+6. Only when ready to erase the selected drive, type `ERASE`, use **Erase and Flash SSD** and confirm. Interrupting deployment can leave an incomplete installation.
+7. Review the report and use Windows safe removal before disconnecting. Resolve failed checks before installing the SSD. Follow the [device service guide](https://learn.microsoft.com/en-us/surface/surface-service-and-repair) and verify first boot on the Surface.
 
-The **PowerShell** pane at the bottom shows every command the app runs (DISM, diskpart, bcdboot,
-reagentc, storage cmdlets) and their output, live.
+## Interface
 
-To flash several SSDs, keep the app open. The loaded image is reused.
+The screenshots use fictional storage and image details in the app's preview mode.
 
-## What it writes
+![Light interface with a sample SSD](docs/light.png)
 
-GPT disk, Microsoft reference UEFI layout:
+![Expert options in dark mode](docs/dark.png)
 
-| # | Partition | Size | Notes |
-|---|-----------|------|-------|
-| 1 | EFI System (FAT32) | 260 MB | `bcdboot /s /f UEFI` (+ `\EFI\Boot\bootaa64.efi` fallback) |
-| 2 | MSR | 16 MB | |
-| 3 | Windows (NTFS) | rest | `DISM /Apply-Image` (split `.swm` supported) |
-| 4 | Recovery (NTFS) | 1024 MB | WinRE, type `de94bba4-...`, attributes `0x8000000000000001` |
+## Recovery images and downloads
 
-`bcdboot /s` never touches this PC's own UEFI boot entries. If the PC's bcdboot can't service the
-ARM64 image, the boot store is built manually with `bcdedit`.
+Filter the image library by filename, model, architecture, build or language. Add local or network
+folders to the scan. Duplicate checking reads matching sets in full. Metadata inferred from a
+filename is provisional until DISM reads the image. Keep split SWM files together.
+BITS transfers support pause and resume. If the server requires the Edge session, the browser
+transfer has different controls. Provide a trusted SHA-256 when available. Archive readability
+and a locally calculated hash alone do not authenticate the publisher.
 
-## Safety
+## Deployment and service
 
-- The Windows system/boot disk, the page-file disk, dynamic disks and the disks holding the image or work folder are locked.
-- USB enclosures that report 4K sectors are refused, because the Surface could not read the partition table.
-- Disks are never auto-selected. The disk identity (unique ID + serial + size) is re-checked right before wiping.
-- Typing `ERASE` plus a final confirmation is required.
-- The SSD is taken offline at the end, so it's safe to unplug.
+OrclSSDFlash creates a 260 MB FAT32 EFI partition, a 16 MB MSR, Windows and a final WinRE
+partition (1024 MB by default). It checks Windows files, boot architecture, BCD entries,
+recovery registration and GPT layout. A partial result needs review. Reports describe offline
+checks. For a failed or cancelled operation, also check the log.
 
-## Files on your PC
+Enable **Expert** and open **Service center** for settings profiles, deployment history, HTML,
+JSON or CSV export and a diagnostic ZIP. Profiles omit disk selection and erase consent.
+For multiple drives, reuse the loaded image and select each new target separately.
+Offline inspection, driver export and boot or WinRE repair require a compatible four-partition
+layout and an accessible Windows volume. Repairs modify the selected drive. Back it up first.
 
-- Logs: `%LOCALAPPDATA%\OrclSSDFlash\logs`
-- Settings: `%LOCALAPPDATA%\OrclSSDFlash\settings.json`
-- Microsoft sign-in (Edge profile): `%LOCALAPPDATA%\OrclSSDFlash\msedge-profile`. Use **Forget sign-in** to delete it.
-- Default work folder: `%LOCALAPPDATA%\OrclSSDFlash\work` (keep it out of OneDrive)
+## Local data
 
-## Build from source
+Settings, work files, reports, logs and the dedicated Edge profile live under
+`%LOCALAPPDATA%\OrclSSDFlash`. Use **Forget sign-in** to remove the sign-in profile.
+Review logs before sharing. The support ZIP contains system and tool versions, deployment
+summaries and log counts. The optional GitHub check verifies downloaded files against
+GitHub's asset SHA-256. Run the new file manually after closing the old version.
 
-```bash
-powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
+## Build and test
+
+From the repository root in Windows PowerShell 5.1:
+
+```powershell
+.\build.ps1
+Invoke-Pester .\tests
 ```
 
-It uses the C# compiler included with .NET Framework 4.x, so no SDK or downloads are needed. The exe is written to the
-**parent folder** of this repository (`..\OrclSSDFlash.exe`), which keeps the working folder clean. The GUI
-(`src/OrclSSDFlash.ps1`) and the engine (`src/FlashEngine.psm1`) are embedded in the exe and run from memory.
-
-Tests (Pester 3.4+, which ships with Windows):
-
-```bash
-powershell -NoProfile -Command "Invoke-Pester .\tests"
-```
-
-For a safe end-to-end test without a real SSD, create a VHDX (Disk Management -> Action -> Create VHD,
-64 GB+), attach it, tick **Advanced -> List virtual disks** and flash that.
-
-## Disclaimer
-
-Not affiliated with or endorsed by Microsoft. Surface and Windows are trademarks of Microsoft Corporation.
-Recovery images are downloaded from Microsoft by the user, under Microsoft's terms.
+The build embeds the UI, engine modules and translations in `..\OrclSSDFlash.exe`.
+The automated tests use temporary files and simulated disk operations. Start with Pester 3.4.0
+for the same test environment as the build workflow.
 
 ## Device profiles
 
@@ -97,3 +84,6 @@ To extend the list independently, save a UTF-8 array in `%LOCALAPPDATA%\OrclSSDF
 ```
 
 Use `arm64` or `x64`. Hover over a profile for storage notes.
+
+
+Independent project by Oracooll. Surface and Windows are trademarks of Microsoft Corporation.

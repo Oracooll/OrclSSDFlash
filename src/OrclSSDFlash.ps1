@@ -7,13 +7,14 @@ param(
     # With -RenderPreview: select this disk number first so the layout preview is drawn.
     [int]$PreviewDisk = -1,
     [ValidateSet("Light", "Dark", "System")][string]$PreviewTheme = "Light",
+    [ValidateSet("EN","BG")][string]$PreviewLanguage = "EN",
     [switch]$PreviewExpert
 )
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 
-$AppVersion = '1.9.0'
+$AppVersion = '2.0.0'
 # The exe passes the engine source in $OrclModuleText (nothing is read from disk); when run as a
 # plain script during development the module file next to this script is used.
 $ModuleText = if (Get-Variable -Name OrclModuleText -ValueOnly -ErrorAction SilentlyContinue) { $OrclModuleText }
@@ -129,8 +130,11 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
     <Border DockPanel.Dock="Top" Background="#111827" Padding="20,14">
       <DockPanel>
         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-          <ComboBox x:Name="Theme" Width="92" Margin="0,0,12,0" VerticalAlignment="Center" AutomationProperties.Name="Color theme" ToolTip="Color theme">
-            <ComboBoxItem Content="System"/><ComboBoxItem Content="Light"/><ComboBoxItem Content="Dark"/>
+          <ComboBox x:Name="UiLanguage" Width="56" Margin="0,0,6,0" VerticalAlignment="Center" AutomationProperties.Name="Language" ToolTip="Language / EN or BG">
+            <ComboBoxItem Content="EN"/><ComboBoxItem Content="BG"/>
+          </ComboBox>
+          <ComboBox x:Name="Theme" Width="88" Margin="0,0,12,0" VerticalAlignment="Center" AutomationProperties.Name="Color theme" ToolTip="Color theme">
+            <ComboBoxItem Tag="System" Content="System"/><ComboBoxItem Tag="Light" Content="Light"/><ComboBoxItem Tag="Dark" Content="Dark"/>
           </ComboBox>
           <CheckBox x:Name="Expert" Content="Expert" VerticalAlignment="Center" Foreground="White" Margin="0,0,6,0" ToolTip="Show deployment options and open the technical console"/>
           <Button x:Name="GetImage" Style="{StaticResource Link}" Content="Find / download recovery image"/>
@@ -443,6 +447,73 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
 </Window>
 '@
 
+# Translations apply to UI labels only. Paths, device names, log output and commands stay literal.
+$script:Language = 'EN'
+$script:Bg = @{}
+$dictionary = if (Get-Variable -Name OrclBulgarian -ValueOnly -ErrorAction SilentlyContinue) {
+    $OrclBulgarian
+} else {
+    [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Languages/bg-BG.json'), [Text.Encoding]::UTF8)
+}
+foreach ($entry in ($dictionary | ConvertFrom-Json).PSObject.Properties) {
+    $script:Bg[$entry.Name] = $entry.Value
+}
+function Get-UiText {
+    param([string]$Text)
+    if ($script:Language -eq 'BG' -and $script:Bg.ContainsKey($Text)) { return $script:Bg[$Text] }
+    $Text
+}
+function Get-TranslatedControls {
+    param($View)
+    if ($View -isnot [Windows.DependencyObject]) { return }
+    $properties = @()
+    if (-not [Windows.Data.BindingOperations]::IsDataBound($View,[Windows.FrameworkElement]::ToolTipProperty)) { $properties += 'ToolTip' }
+    if ($View -is [Windows.Controls.TextBlock]) { $properties += 'Text' }
+    if ($View -is [Windows.Controls.Primitives.ButtonBase]) { $properties += 'Content' }
+    if ($View -is [Windows.Controls.Expander]) { $properties += 'Header' }
+    if ($View -is [Windows.Window]) { $properties += 'Title' }
+    if ($View -is [Windows.Controls.ListView] -and $View.View) {
+        foreach ($column in $View.View.Columns) {
+            if ($column.Header -is [string] -and $script:Bg.ContainsKey($column.Header)) {
+                [pscustomobject]@{Control=$column; Property='Header'; Original=$column.Header}
+            }
+        }
+    }
+    foreach ($property in $properties) {
+        $label = $View.$property
+        if ($label -is [string] -and $script:Bg.ContainsKey($label)) {
+            [pscustomobject]@{Control=$View; Property=$property; Original=$label}
+        }
+    }
+    if ($View -is [Windows.Controls.ItemsControl] -or $View -is [Windows.Controls.Primitives.TextBoxBase]) { return }
+    foreach ($child in [Windows.LogicalTreeHelper]::GetChildren($View)) {
+        Get-TranslatedControls $child
+    }
+}
+function Set-TranslatedControls {
+    param($Labels)
+    foreach ($label in $Labels) {
+        $property = $label.Property
+        $current = $label.Control.$property
+        if ($current -eq $label.Original -or $current -eq $script:Bg[$label.Original]) {
+            $label.Control.$property = Get-UiText $label.Original
+        }
+    }
+}
+function Update-Language {
+    $script:Language = if ($ui.UiLanguage.SelectedIndex -eq 1) { 'BG' } else { 'EN' }
+    Set-TranslatedControls $script:Labels
+    foreach ($themeItem in $ui.Theme.Items) {
+        $themeItem.Content = Get-UiText $themeItem.Tag
+    }
+    $ui.Confirm.Text = ''
+    Show-ImageInfo
+    New-LayoutLegend
+    Update-DiskRows
+    Update-Ui
+}
+
+
 $window = [Windows.Markup.XamlReader]::Load((New-Object Xml.XmlNodeReader $xaml))
 $ui = @{}
 foreach ($node in $xaml.SelectNodes('//*[@*[local-name()="Name"]]')) {
@@ -466,6 +537,7 @@ $script:Mode = $null
 $script:Prepared = $null
 $script:PreparedFor = $null
 $script:PreparingFor = $null
+$script:SessionImages = [Collections.Generic.List[object]]::new()
 $script:PendingImage = $null
 $script:StartedAt = $null
 $script:CloseWhenDone = $false
@@ -545,7 +617,7 @@ function Write-UiLogFile {
 function Show-Message {
     param([string]$Text, [string]$Icon = 'Information', [string]$Buttons = 'OK')
     $default = if ($Buttons -eq 'YesNo') { 'No' } else { 'OK' }
-    [Windows.MessageBox]::Show($window, $Text, 'OrclSSDFlash', $Buttons, $Icon, $default)
+    [Windows.MessageBox]::Show($window, (Get-UiText $Text), 'OrclSSDFlash', $Buttons, $Icon, $default)
 }
 
 function Get-RecoverySize {
@@ -577,24 +649,26 @@ function Update-Ui {
         $ui[$c].IsEnabled = -not $busy
     }
     $ui.Editions.IsEnabled = (-not $busy) -and $script:Prepared -and $ui.Editions.Items.Count -gt 1
-    $ui.Prepare.IsEnabled = (-not $busy) -and [bool]$ui.ImagePath.Text.Trim()
+    $ui.Prepare.IsEnabled = (-not $busy) -and -not $script:MsDownloading -and [bool]$ui.ImagePath.Text.Trim()
     $ui.Cancel.IsEnabled = $busy -and -not $script:Sync.Cancel
 
     $disk = $script:SelectedDisk
     $ui.Diagnostics.IsEnabled = -not $busy -and $disk -and $disk.Eligible
     $ui.CreateVhd.IsEnabled = -not $busy -and $ui.Expert.IsChecked -and [bool]$ui.WorkDir.Text.Trim()
-    $canPlan = -not $busy -and $disk -and $disk.Eligible -and $script:Prepared -and $ui.Editions.SelectedItem -and (Test-ArchMatch) -and
+    $canPlan = -not $busy -and -not $script:MsDownloading -and $disk -and $disk.Eligible -and $script:Prepared -and $ui.Editions.SelectedItem -and (Test-ArchMatch) -and
         [bool]$ui.WorkDir.Text.Trim() -and ($null -ne (Get-RecoverySize))
-    $ui.ServiceCenter.IsEnabled = -not $busy
+    $ui.ServiceCenter.IsEnabled = -not $busy -and -not $script:MsDownloading
     $ui.DryRun.IsEnabled = $canPlan
-    $ui.Confirm.IsEnabled = -not $busy -and $disk -and $disk.Eligible
+    $ui.Confirm.IsEnabled = $canPlan
     if ($disk -and $disk.Eligible) {
-        $ui.ConfirmTarget.Text = 'Disk {0} - {1} ({2}, {3}) will be completely erased.' -f $disk.Number, $disk.FriendlyName, $disk.SizeText, $disk.BusType
-        if ($disk.DataWarning) { $ui.ConfirmTarget.Text += " $($disk.DataWarning)" }
+        $ui.ConfirmTarget.Text = (Get-UiText 'Disk {0} - {1} ({2}, {3}) will be completely erased.') -f $disk.Number, $disk.FriendlyName, $disk.SizeText, $disk.BusType
+        if ($disk.DataWarning) { $ui.ConfirmTarget.Text += " $(Get-UiText $disk.DataWarning)" }
     }
     elseif ($disk) { $ui.ConfirmTarget.Text = "Disk $($disk.Number) cannot be used: $($disk.Status)." }
-    else { $ui.ConfirmTarget.Text = 'Select a target SSD. Everything on it will be erased.' }
+    else { $ui.ConfirmTarget.Text = (Get-UiText 'Select a target SSD. Everything on it will be erased.') }
 
+    $ui.Help.IsEnabled = -not $busy
+    $ui.UiLanguage.IsEnabled = -not $busy
     $ui.Theme.IsEnabled = -not $busy
     $ui.Expert.IsEnabled = -not $busy
     $ui.DeviceProfile.IsEnabled = -not $busy
@@ -602,7 +676,8 @@ function Update-Ui {
 }
 
 function Update-Disks {
-    if ($script:Busy) { return }
+    if ($script:Busy) { $script:DiskRefreshPending = $true; return }
+    $script:DiskRefreshPending = $false
     # Arrival, removal or a failed refresh invalidates the operator's previous consent.
     $script:SelectedDisk = $null
     $ui.Confirm.Text = ''
@@ -625,7 +700,7 @@ function Reset-Prepared {
     $script:Prepared = $null
     $script:PreparedFor = $null
     $ui.Editions.ItemsSource = $null
-    $ui.ImageInfo.Text = 'Click Load image to read the image.'
+    $ui.ImageInfo.Text = (Get-UiText 'Click Load image to read the image.')
     Update-Ui
 }
 
@@ -668,44 +743,59 @@ function Start-Worker {
     $ui.Progress.Value = 0
     Update-Ui
 
-    $rs = [runspacefactory]::CreateRunspace()
-    $rs.ApartmentState = 'MTA'
-    $rs.Open()
-    $ps = [powershell]::Create()
-    $ps.Runspace = $rs
-    [void]$ps.AddScript({
-            param($ModuleText, $Queue, $Sync, $LogFile, $Mode, $Params)
-            $result = $null
-            $failed = $null
-            try {
-                New-Module -Name FlashEngine -ScriptBlock ([scriptblock]::Create($ModuleText)) | Import-Module -Force
-                Set-OrclHost -Sink $Queue -Control $Sync -LogFile $LogFile
-                switch ($Mode) {
-                    'prepare' { $result = Initialize-OrclImageSource @Params }
-                    'service' { $result = Invoke-OrclService @Params }
-                    'diagnostics' { $result = Get-OrclDiskDiagnostics @Params }
-                    'vhd' { $result = New-OrclTestDisk @Params }
-                    'dry' { $result = Invoke-OrclFlash @Params -DryRun }
-                    'flash' { $result = Invoke-OrclFlash @Params }
+    $rs = $null
+    $ps = $null
+    try {
+        $rs = [runspacefactory]::CreateRunspace()
+        $rs.ApartmentState = 'MTA'
+        $rs.Open()
+        $ps = [powershell]::Create()
+        $ps.Runspace = $rs
+        [void]$ps.AddScript({
+                param($ModuleText, $Queue, $Sync, $LogFile, $Mode, $Params)
+                $result = $null
+                $failed = $null
+                try {
+                    New-Module -Name FlashEngine -ScriptBlock ([scriptblock]::Create($ModuleText)) | Import-Module -Force
+                    Set-OrclHost -Sink $Queue -Control $Sync -LogFile $LogFile
+                    switch ($Mode) {
+                        'prepare' { $result = Initialize-OrclImageSource @Params }
+                        'update' { $result = Save-OrclUpdate @Params }
+                        'service' { $result = Invoke-OrclService @Params }
+                        'diagnostics' { $result = Get-OrclDiskDiagnostics @Params }
+                        'vhd' { $result = New-OrclTestDisk @Params }
+                        'dry' { $result = Invoke-OrclFlash @Params -DryRun }
+                        'flash' { $result = Invoke-OrclFlash @Params }
+                    }
                 }
-            }
-            catch {
-                $failed = $_.Exception.Message
-                if ($_.Exception -is [OperationCanceledException]) { $failed = 'Cancelled.' }
-                try { Write-OrclEvent error $failed } catch { $Queue.Enqueue([pscustomobject]@{ Kind = 'error'; Message = $failed; Percent = -1; Data = $null }) }
-            }
-            finally {
-                $Queue.Enqueue([pscustomobject]@{ Kind = 'done'; Message = $Mode; Percent = -1; Data = [pscustomobject]@{ Result = $result; Error = $failed } })
-            }
-        })
-    foreach ($a in @($ModuleText, $script:Queue, $script:Sync, $script:LogFile, $Mode, $Params)) { [void]$ps.AddArgument($a) }
-    $script:Worker = @{ PS = $ps; Runspace = $rs; Handle = $ps.BeginInvoke() }
+                catch {
+                    $failed = $_.Exception.Message
+                    if ($_.Exception -is [OperationCanceledException]) { $failed = 'Cancelled.' }
+                    try { Write-OrclEvent error $failed } catch { $Queue.Enqueue([pscustomobject]@{ Kind = 'error'; Message = $failed; Percent = -1; Data = $null }) }
+                }
+                finally {
+                    $Queue.Enqueue([pscustomobject]@{ Kind = 'done'; Message = $Mode; Percent = -1; Data = [pscustomobject]@{ Result = $result; Error = $failed } })
+                }
+            })
+        foreach ($a in @($ModuleText, $script:Queue, $script:Sync, $script:LogFile, $Mode, $Params)) { [void]$ps.AddArgument($a) }
+        $script:Worker = @{ PS = $ps; Runspace = $rs; Handle = $ps.BeginInvoke() }
+    }
+    catch {
+        if ($ps) { $ps.Dispose() }
+        if ($rs) { $rs.Dispose() }
+        $script:Busy = $false
+        $ui.Confirm.Clear()
+        Update-Ui
+        Add-Log $_.Exception.Message 'error'
+        Show-Message $_.Exception.Message 'Error' | Out-Null
+    }
 }
 
 function Complete-Worker {
     param($Evt)
     if ($script:Worker) {
-        try { $script:Worker.PS.EndInvoke($script:Worker.Handle) | Out-Null } catch { }
+        try { $script:Worker.PS.EndInvoke($script:Worker.Handle) | Out-Null }
+        catch { $Evt.Data.Error = $_.Exception.Message }
         $script:Worker.PS.Dispose()
         $script:Worker.Runspace.Dispose()
         $script:Worker = $null
@@ -713,32 +803,42 @@ function Complete-Worker {
     $script:Busy = $false
     $outcome = $Evt.Data
     $mode = $Evt.Message
+    if ($null -eq $outcome.Result -and -not $outcome.Error) {
+        $outcome.Error = 'No result received. Check the log before continuing.'
+    }
 
     if ($mode -eq 'prepare') {
         if (-not $outcome.Error -and $outcome.Result) {
             $script:Prepared = $outcome.Result
+            if ($script:Prepared.Extracted) { $script:SessionImages.Add($script:Prepared) }
             $script:PreparedFor = $script:PreparingFor
             $ui.Editions.ItemsSource = @($script:Prepared.Images)
             $ui.Editions.SelectedIndex = 0
             Show-ImageInfo
-            $ui.Status.Text = 'Image loaded. Select the target SSD.'
+            $ui.Status.Text = (Get-UiText 'Image loaded. Select the target SSD.')
             $ui.Progress.Value = 100
+            Update-Disks
         }
         else {
-            $ui.Status.Text = 'Could not load the image.'
+            $ui.Status.Text = (Get-UiText 'Could not load the image.')
             $ui.Progress.Value = 0
             if ($outcome.Error -ne 'Cancelled.') { Show-Message "Could not load the image:`n`n$($outcome.Error)" 'Error' | Out-Null }
         }
     }
+    elseif ($mode -eq 'update') {
+        $ui.Status.Text = if ($outcome.Error) { Get-UiText 'Update download failed.' } else { Get-UiText 'Update file verified.' }
+        if ($outcome.Error) { Show-Message $outcome.Error 'Warning' | Out-Null }
+        else { Show-Message ([string]$outcome.Result) | Out-Null }
+    }
     elseif ($mode -eq 'service') {
-        $ui.Status.Text = if ($outcome.Error) { 'Service operation stopped.' } else { 'Service operation complete.' }
+        $ui.Status.Text = if ($outcome.Error) { Get-UiText 'Service operation stopped.' } else { Get-UiText 'Service operation complete.' }
         if ($outcome.Error) { Show-Message $outcome.Error 'Warning' | Out-Null }
         else { Show-Message ([string]$outcome.Result) | Out-Null }
         Update-Disks
     }
     elseif ($mode -eq 'diagnostics') {
         if ($outcome.Error -or -not $outcome.Result) {
-            $ui.Status.Text = if ($outcome.Error -eq 'Cancelled.') { 'Health check cancelled.' } else { 'Health check failed.' }
+            $ui.Status.Text = if ($outcome.Error -eq 'Cancelled.') { Get-UiText 'Health check cancelled.' } else { Get-UiText 'Health check failed.' }
             if ($outcome.Error -ne 'Cancelled.') {
                 Show-Message "Health check failed.`n`n$($outcome.Error)" 'Warning' | Out-Null
             }
@@ -751,28 +851,25 @@ function Complete-Worker {
                 $icon = 'Warning'
                 $text = ($report.Warnings -join "`n") + "`n`n" + $text
             }
-            $ui.Status.Text = 'Health check finished.'
+            $ui.Status.Text = (Get-UiText 'Health check finished.')
             Show-Message $text $icon | Out-Null
         }
         Update-Disks
     }
     elseif ($mode -in 'dry','vhd') {
         $ui.Confirm.Text = ''
-        if (-not $outcome.Result -and -not $outcome.Error) {
-            $outcome.Error = 'No result received. Check the log before continuing.'
-        }
         if ($outcome.Error) {
-            $ui.Status.Text = 'Check failed.'
+            $ui.Status.Text = (Get-UiText 'Check failed.')
             Show-Message $outcome.Error 'Warning' | Out-Null
         }
         elseif ($mode -eq 'dry') {
-            $ui.Status.Text = 'Dry run passed. No changes made to the disk.'
+            $ui.Status.Text = (Get-UiText 'Dry run passed. No changes made to the disk.')
             Show-Message "Dry run - planned commands only`n`n$($outcome.Result)" | Out-Null
         }
         else {
             $ui.ShowVirtual.IsChecked = $true
             Update-Disks
-            $ui.Status.Text = 'Test VHDX attached.'
+            $ui.Status.Text = (Get-UiText 'Test VHDX attached.')
             Show-Message "Test disk attached: $($outcome.Result)`nSelect the new virtual disk manually. Detach it in Disk Management after testing." | Out-Null
         }
     }
@@ -780,20 +877,20 @@ function Complete-Worker {
         $ui.Confirm.Text = ''
         if (-not $outcome.Error -and $outcome.Result) {
             $r = $outcome.Result
-            $ui.Status.Text = "Disk $($r.DiskNumber) - $($r.Status)"
+            $ui.Status.Text = ((Get-UiText 'Disk {0}') -f $r.DiskNumber) + ' - ' + (Get-UiText $r.Status)
             $icon = switch ($r.Status) { 'Success' { 'Information' } 'Partial' { 'Warning' } default { 'Error' } }
             $details = foreach ($check in $r.Checks) {
                 if (-not $check.Passed) { "$($check.Name): $($check.Detail)" }
             }
-            $notice = if ($r.TakenOffline) { 'Disk offline. Use Safely Remove Hardware for USB.' } else { 'Keep the disk connected until Windows confirms safe removal or shut down the PC.' }
-            $reportNote = if ($r.ReportPath) { "Report: $($r.ReportPath)" } else { 'HTML report not saved. Check the log.' }
+            $notice = if ($r.TakenOffline) { Get-UiText 'Disk offline. Use Safely Remove Hardware for USB.' } else { Get-UiText 'Keep the disk connected until Windows confirms safe removal or shut down the PC.' }
+            $reportNote = if ($r.ReportPath) { "Report: $($r.ReportPath)" } else { Get-UiText 'HTML report not saved. Check the log.' }
             $summary = (@($ui.Status.Text, ($details -join "`n"), $notice, $reportNote) | Where-Object { $_ }) -join "`n`n"
             if ($r.Status -eq 'Failed') { $ui.Progress.Value = 0 }
             Show-Message $summary $icon | Out-Null
         }
         else {
             $ui.Progress.Value = 0
-            $ui.Status.Text = if ($outcome.Error -eq 'Cancelled.') { 'Cancelled. Check the log for incomplete steps.' } else { 'Flash failed. See the log.' }
+            $ui.Status.Text = if ($outcome.Error -eq 'Cancelled.') { Get-UiText 'Cancelled. Check the log for incomplete steps.' } else { Get-UiText 'Flash failed. See the log.' }
             if ($outcome.Error -ne 'Cancelled.') {
                 Show-Message "Flashing failed:`n`n$($outcome.Error)`n`nCheck the log before using the disk. If partitioning started, the installation may be incomplete." 'Error' | Out-Null
             }
@@ -802,7 +899,15 @@ function Complete-Worker {
     }
     $ui.Elapsed.Text = ''
     Update-Ui
-    if ($script:CloseWhenDone) { $window.Close(); return }
+    if ($script:DiskRefreshPending) {
+        $script:DiskRefreshPending = $false
+        Update-Disks
+    }
+    if ($script:CloseWhenDone) {
+        $script:CloseWhenDone = $false
+        $window.Close()
+        return
+    }
     if ($script:PendingImage) {
         $ui.ImagePath.Text = $script:PendingImage
         $script:PendingImage = $null
@@ -833,6 +938,11 @@ function Invoke-QueuePump {
             try { Add-Log "Internal error handling $($evt.Kind) event: $($_.Exception.Message)" 'error' } catch { }
         }
     }
+    # A worker can terminate before its script starts, without queuing a done event.
+    if ($script:Worker -and $script:Worker.Handle.IsCompleted -and $script:Queue.IsEmpty) {
+        $failure = [pscustomobject]@{ Result=$null; Error='The background operation ended unexpectedly.' }
+        Complete-Worker ([pscustomobject]@{ Message=$script:Mode; Data=$failure })
+    }
     if ($script:Busy -and $script:StartedAt) {
         $ui.Elapsed.Text = '{0:hh\:mm\:ss}' -f ((Get-Date) - $script:StartedAt)
     }
@@ -860,11 +970,11 @@ function Format-Size {
 function New-TextLine {
     param([string]$Text, [double]$Size = 11.5, [string]$Weight = 'Normal', [string]$Color = '#111827')
     $tb = New-Object Windows.Controls.TextBlock
-    $tb.Text = $Text
+    $tb.Text = Get-UiText $Text
     $tb.FontSize = $Size
     $tb.FontWeight = $Weight
     $tb.Foreground = New-Brush $Color
-    $tb.ToolTip = $Text
+    $tb.ToolTip = $tb.Text
     $tb.TextTrimming = 'CharacterEllipsis'
     $tb
 }
@@ -890,9 +1000,9 @@ function New-LayoutLegend {
 function New-LayoutRow {
     param([string[]]$Header, [object[]]$Parts, [long]$DiskSize, [string]$Caption)
     $row = New-Object Windows.Controls.Grid
-    $row.Height = 64
+    $row.Height = 68
     $row.Margin = New-Object Windows.Thickness 0, 0, 0, 8
-    $c0 = New-Object Windows.Controls.ColumnDefinition; $c0.Width = New-Object Windows.GridLength 136
+    $c0 = New-Object Windows.Controls.ColumnDefinition; $c0.Width = New-Object Windows.GridLength 172
     $c1 = New-Object Windows.Controls.ColumnDefinition; $c1.Width = New-Object Windows.GridLength 1, ([Windows.GridUnitType]::Star)
     $row.ColumnDefinitions.Add($c0); $row.ColumnDefinitions.Add($c1)
 
@@ -920,6 +1030,7 @@ function New-LayoutRow {
         $share = [math]::Max($minShare, $p.Size / $total)
         $cd = New-Object Windows.Controls.ColumnDefinition
         $cd.Width = New-Object Windows.GridLength ($share * 1000), ([Windows.GridUnitType]::Star)
+        if ($parts.Count -le 5) { $cd.MinWidth = 108 }
         $bar.ColumnDefinitions.Add($cd)
 
         $style = $script:RoleStyle[$p.Role]
@@ -956,8 +1067,10 @@ function New-LayoutRow {
         $text = New-Object Windows.Controls.StackPanel
         $text.Margin = New-Object Windows.Thickness 5, 2, 4, 0
         $title = $p.Name
-        if (-not $p.Label) {
-            switch ($p.Role) { 'efi' { $title = 'EFI' } 'msr' { $title = 'MSR' } 'recovery' { $title = 'Recovery' } }
+        switch ($p.Role) {
+            'efi' { $title = 'EFI' }
+            'msr' { $title = 'MSR' }
+            'recovery' { $title = 'WinRE' }
         }
         if ($p.Letter) { $title = "$title ($($p.Letter))" }
         [void]$text.Children.Add((New-TextLine $title 11 'SemiBold'))
@@ -965,7 +1078,10 @@ function New-LayoutRow {
         if ($p.FileSystem) { $line2 += " $($p.FileSystem)" }
         [void]$text.Children.Add((New-TextLine $line2 11))
         $line3 = if ($p.Role -eq 'free') { 'Unallocated' }
-        elseif ($p.UsedBytes -gt 0) { '{0} used' -f (Format-Size $p.UsedBytes) }
+        elseif ($p.UsedBytes -gt 0) { (Get-UiText '{0} used') -f (Format-Size $p.UsedBytes) }
+        elseif ($p.Role -eq 'efi') { Get-UiText 'Boot files' }
+        elseif ($p.Role -eq 'msr') { Get-UiText 'Reserved' }
+        elseif ($p.Role -eq 'recovery') { Get-UiText 'Recovery tools' }
         else { $p.Notes }
         if ($line3) { [void]$text.Children.Add((New-TextLine $line3 10 'Normal' '#6B7280')) }
         [void]$dock.Children.Add($text)
@@ -981,11 +1097,13 @@ function New-LayoutRow {
         if ($p.UsedBytes -gt 0) { $tip += "Used: $(Format-Size $p.UsedBytes)" }
         if ($p.Notes) { $tip += $p.Notes }
         $cell.ToolTip = $tip -join "`n"
+        foreach ($line in $text.Children) { $line.ToolTip = $cell.ToolTip }
         [void]$bar.Children.Add($cell)
         $col++
     }
     # Left edge of the first partition.
     $edge = New-Object Windows.Controls.Border
+    $edge.IsHitTestVisible = $false
     $edge.BorderBrush = New-Brush '#9CA3AF'
     $edge.BorderThickness = New-Object Windows.Thickness 1, 0, 0, 0
     [Windows.Controls.Grid]::SetColumnSpan($edge, [math]::Max(1, $col))
@@ -1008,15 +1126,15 @@ function Update-DiskRows {
     $ui.DiskRows.Children.Clear()
     $script:DiskFrames = @{}
     foreach ($d in @($script:DiskList | Where-Object { $_ })) {
-        $state = if ($d.IsOffline) { 'Offline' } else { 'Online' }
-        $style = if ($d.PartitionStyle -eq 'RAW') { 'Not initialized' } else { "Basic $($d.PartitionStyle)" }
+        $state = if ($d.IsOffline) { Get-UiText 'Offline' } else { Get-UiText 'Online' }
+        $style = if ($d.PartitionStyle -eq 'RAW') { Get-UiText 'Not initialized' } else { "Basic $($d.PartitionStyle)" }
         $parts = @()
         if ($RenderPreview) { $parts = $d.Parts }
         else { try { $parts = @(Get-OrclCurrentLayout -DiskNumber $d.Number) } catch { } }
-        $serial = if ($d.SerialNumber) { " | serial $($d.SerialNumber)" } else { '' }
-        $status = if ($d.Eligible) { $d.Status } else { "LOCKED - $($d.Status)" }
+        $serial = if ($d.SerialNumber) { " | $(Get-UiText 'serial') $($d.SerialNumber)" } else { '' }
+        $status = if ($d.Eligible) { Get-UiText $d.Status } else { "LOCKED - $(Get-UiText $d.Status)" }
         $caption = '{0} | {1}{2} | {3}' -f $d.FriendlyName, $d.BusType, $serial, $status
-        $row = New-LayoutRow -Header @("Disk $($d.Number)", "$style | $($d.SizeText)", $state) -Parts $parts -DiskSize $d.Size -Caption $caption
+        $row = New-LayoutRow -Header @(((Get-UiText 'Disk {0}') -f $d.Number), "$style | $($d.SizeText)", $state) -Parts $parts -DiskSize $d.Size -Caption $caption
 
         $frame = New-Object Windows.Controls.Border
         $frame.BorderThickness = New-Object Windows.Thickness 2
@@ -1082,9 +1200,9 @@ function Update-LayoutPreview {
     $img = $ui.Editions.SelectedItem
     $imgBytes = if ($img) { [long]$img.SizeBytes } else { [long]0 }
     $planned = @(Get-OrclPlannedLayout -DiskSize $disk.Size -RecoverySizeMB $rec -ImageBytes $imgBytes)
-    $what = if ($img) { '{0} ({1} image)' -f $img.Name, (Format-Size $img.SizeBytes) } else { 'load an image to see how much space Windows uses' }
-    $row = New-LayoutRow -Header @("Disk $($disk.Number)", "Basic GPT | $($disk.SizeText)", 'After flashing') -Parts $planned -DiskSize $disk.Size `
-        -Caption "AFTER FLASHING disk $($disk.Number) - $what (approximate sizes)"
+    $what = if ($img) { (Get-UiText '{0} ({1} image)') -f $img.Name, (Format-Size $img.SizeBytes) } else { Get-UiText 'load an image to see how much space Windows uses' }
+    $row = New-LayoutRow -Header @(((Get-UiText 'Disk {0}') -f $disk.Number), "Basic GPT | $($disk.SizeText)", 'After flashing') -Parts $planned -DiskSize $disk.Size `
+        -Caption ((Get-UiText 'AFTER FLASHING disk {0} - {1} (approximate sizes)') -f $disk.Number, $what)
     $frame = New-Object Windows.Controls.Border
     $frame.BorderThickness = New-Object Windows.Thickness 2
     $frame.BorderBrush = New-Brush '#16A34A'
@@ -1113,7 +1231,8 @@ function Read-Settings {
 function Save-Settings {
     if ($RenderPreview) { return }
     try {
-        $script:Settings.Theme = $ui.Theme.SelectedItem.Content
+        $script:Settings.Language = $script:Language
+        $script:Settings.Theme = $ui.Theme.SelectedItem.Tag
         $script:Settings.Expert = [bool]$ui.Expert.IsChecked
         $script:Settings.Console = [bool]$ui.Console.IsExpanded
         $script:Settings.Maximized = $window.WindowState -eq "Maximized"
@@ -1125,9 +1244,17 @@ function Save-Settings {
         $script:Settings.RecoverySize = $ui.RecoverySize.Text.Trim()
         $dir = Split-Path -Parent $script:SettingsPath
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-        $script:Settings | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:SettingsPath -Encoding UTF8
+        $tempPath = Join-Path $dir ("settings-" + [guid]::NewGuid().ToString("N") + ".tmp")
+        try {
+            [IO.File]::WriteAllText($tempPath, ($script:Settings | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($true))
+            if ([IO.File]::Exists($script:SettingsPath)) {
+                [IO.File]::Replace($tempPath, $script:SettingsPath, [NullString]::Value)
+            }
+            else { [IO.File]::Move($tempPath, $script:SettingsPath) }
+        }
+        finally { if ([IO.File]::Exists($tempPath)) { [IO.File]::Delete($tempPath) } }
     }
-    catch { }
+    catch { Add-Log "Settings could not be saved: $($_.Exception.Message)" 'warn' }
 }
 
 $script:Settings = if ($RenderPreview) { @{} } else { Read-Settings }
@@ -1140,7 +1267,7 @@ $script:MsSync = [hashtable]::Synchronized(@{ Cancel = $false; Commands = (New-O
 $script:MsWorker = $null
 $script:MsState = $null
 $script:MsDownloading = $false
-$script:MsStatusText = 'Not connected'
+$script:MsStatusText = (Get-UiText 'Not connected')
 $script:MsStatusColor = '#9CA3AF'
 $script:MsProductKey = ''
 $script:Finder = $null
@@ -1184,7 +1311,7 @@ function Update-FinderUi {
     $f = $script:Finder.ui
     $connected = [bool]$script:MsWorker
     $ready = $connected -and $script:MsState -and $script:MsState.Phase -eq 'ready'
-    $f.MsStatus.Text = $script:MsStatusText
+    $f.MsStatus.Text = Get-UiText $script:MsStatusText
     $f.MsDot.Fill = New-Brush $script:MsStatusColor
     $f.MsConnect.IsEnabled = -not $connected
     $f.MsShow.IsEnabled = $connected
@@ -1200,13 +1327,13 @@ function Update-FinderUi {
     $f.CompareHashes.IsEnabled = -not $script:ScanWorker
     $f.AddFolder.IsEnabled = -not $script:ScanWorker
     $f.ScanProgress.Visibility = if ($script:ScanWorker) { 'Visible' } else { 'Collapsed' }
-    $f.ScanStatus.Text = if ($script:ScanWorker) { 'Searching drives...' } else { $usage = Get-OrclLibraryUsage -Items @($script:LocalImages)
+    $f.ScanStatus.Text = if ($script:ScanWorker) { Get-UiText 'Searching drives...' } else { $usage = Get-OrclLibraryUsage -Items @($script:LocalImages)
         $summary = '{0} found | {1:N1} GB' -f $usage.Count, ($usage.TotalBytes/1GB)
         if ($script:DuplicatesChecked) { $summary += ' | {0:N1} GB duplicate' -f ($usage.DuplicateBytes/1GB) }
         $summary
     }
     $sel = $f.Results.SelectedItem
-    $f.UseSelected.IsEnabled = [bool]($sel -and $sel.Usable) -and -not $script:Busy
+    $f.UseSelected.IsEnabled = [bool]($sel -and $sel.Usable) -and -not $script:Busy -and -not $script:MsDownloading
 }
 
 function Show-MsMessage {
@@ -1281,12 +1408,54 @@ function Update-MsState {
     Update-FinderUi
 }
 
+function Start-UpdateCheck {
+    param([switch]$Automatic)
+    if ($RenderPreview -or $script:UpdateWorker) { return }
+    $script:UpdateWorker = Start-Background -Arguments @($ModuleText,$script:Queue,$AppVersion,[bool]$Automatic) -Script {
+        param($Text,$Queue,$Current,$Auto)
+        $data = @{Automatic=$Auto; Release=$null; Failure=$null}
+        try {
+            New-Module -Name FlashEngine -ScriptBlock ([scriptblock]::Create($Text)) | Import-Module -Force
+            $data.Release = Get-OrclRelease $Current
+        }
+        catch { $data.Failure = $_.Exception.Message }
+        $Queue.Enqueue([pscustomobject]@{Kind='data'; Message='update-check'; Data=$data; Percent=-1})
+    }.ToString()
+    Add-Log 'Checking GitHub releases...'
+}
+
+function Show-UpdateResult {
+    param($Data)
+    Stop-Background $script:UpdateWorker
+    $script:UpdateWorker = $null
+    if ($Data.Failure) {
+        Add-Log "Update check: $($Data.Failure)" 'warn'
+        if (-not $Data.Automatic) { Show-Message $Data.Failure 'Warning' | Out-Null }
+        return
+    }
+    $release = $Data.Release
+    if (-not $release.Newer) {
+        if (-not $Data.Automatic) { Show-Message (Get-UiText 'You have the latest version.') | Out-Null }
+        return
+    }
+    Add-Log "OrclSSDFlash $($release.Version) is available on GitHub."
+    if ($script:Busy) { return }
+    $prompt = "OrclSSDFlash $($release.Version)`n" + (Get-UiText 'Save the update and verify its SHA-256 against GitHub?')
+    if ((Show-Message $prompt 'Question' 'YesNo') -ne 'Yes') { return }
+    $save = [Microsoft.Win32.SaveFileDialog]::new()
+    $save.Filter = 'Application|*.exe'
+    $save.FileName = "OrclSSDFlash-$($release.Version).exe"
+    if ($save.ShowDialog($window)) { Start-Worker 'update' @{Release=$release; Path=$save.FileName} }
+}
+
 function Invoke-DataEvent {
     param($Evt)
     switch ($Evt.Message) {
+        'update-check' { Show-UpdateResult $Evt.Data }
         'ms-state' { Update-MsState $Evt.Data }
         'ms-error' {
             $script:MsDownloading = $false
+            Update-Ui
             $script:TransferEvent = $null
             if ($script:Finder) {
                 $script:Finder.ui.MsProgress.Visibility = 'Collapsed'
@@ -1302,18 +1471,20 @@ function Invoke-DataEvent {
         }
         'ms-download' {
             $d = $Evt.Data
+            $wasDownloading = $script:MsDownloading
             $script:MsDownloading = $d.State -in 'inProgress','paused','verifying'
+            if ($wasDownloading -ne $script:MsDownloading) { Update-Ui }
             $script:TransferEvent = if ($script:MsDownloading) { $Evt }
             $pct = if ($d.Total -gt 0) { [math]::Min(100.0, [math]::Max(0.0, 100.0 * $d.Received / $d.Total)) } else { 0 }
             $text = 'Downloading {0}: {1:N1} of {2:N1} GB' -f $d.Name, ($d.Received / 1GB), ($d.Total / 1GB)
-            if ($d.State -eq 'paused') { $text = 'Paused - resume when ready.' }
-            if ($d.State -eq 'verifying') { $text = 'Checking ZIP and calculating SHA-256...' }
+            if ($d.State -eq 'paused') { $text = (Get-UiText 'Paused - resume when ready.') }
+            if ($d.State -eq 'verifying') { $text = (Get-UiText 'Checking ZIP and calculating SHA-256...') }
             if ($d.State -eq 'inProgress' -and $d.SpeedBps -gt 0) {
                 $text = '{0:N1}/{1:N1} GB | {2:N1} MB/s' -f ($d.Received/1GB), ($d.Total/1GB), ($d.SpeedBps/1MB)
                 if ($d.EtaSeconds -ge 0) { $text += ' | {0:N0} min left' -f [math]::Ceiling($d.EtaSeconds/60) }
             }
             if ($d.State -eq 'completed') { $text = "Downloaded $($d.Name)" }
-            if ($d.State -eq 'canceled') { $text = 'Download cancelled.' }
+            if ($d.State -eq 'canceled') { $text = (Get-UiText 'Download cancelled.') }
             if ($d.State -eq 'inProgress') { Set-ConsoleProgress "Downloading $($d.Name)" $pct }
             if (-not $script:Busy) {
                 $ui.Status.Text = $text
@@ -1322,7 +1493,7 @@ function Invoke-DataEvent {
             if ($script:Finder) {
                 $f = $script:Finder.ui
                 $f.MsProgressText.Text = $text
-                $f.PauseDownload.Content = if ($d.State -eq 'paused') { 'Resume' } else { 'Pause' }
+                $f.PauseDownload.Content = if ($d.State -eq 'paused') { Get-UiText 'Resume' } else { Get-UiText 'Pause' }
                 $f.PauseDownload.Visibility = if ($d.CanPause -and $d.State -in 'inProgress','paused') { 'Visible' } else { 'Collapsed' }
                 $f.MsProgress.Visibility = if ($script:MsDownloading) { 'Visible' } else { 'Collapsed' }
                 $f.MsProgress.Value = $pct
@@ -1331,6 +1502,7 @@ function Invoke-DataEvent {
         }
         'ms-downloaded' {
             $script:MsDownloading = $false
+            Update-Ui
             $path = [string]$Evt.Data
             Add-Log "Recovery image downloaded: $path" 'status'
             if ($script:Finder) { $script:Finder.Window.Close() }
@@ -1348,6 +1520,7 @@ function Invoke-DataEvent {
             $script:MsWorker = $null
             $script:MsState = $null
             $script:MsDownloading = $false
+            Update-Ui
             $script:MsProductKey = ''
             if ($script:Finder) {
                 $script:Finder.ui.MsProduct.ItemsSource = $null
@@ -1436,6 +1609,7 @@ function Show-Finder {
     $fw = [Windows.Markup.XamlReader]::Load((New-Object Xml.XmlNodeReader $finderXaml))
     $fw.Owner = $window
     Set-ThemeBrushes $fw
+    Set-TranslatedControls @(Get-TranslatedControls $fw)
     $f = @{}
     foreach ($node in $finderXaml.SelectNodes('//*[@*[local-name()="Name"]]')) {
         $name = $node.GetAttribute('Name', 'http://schemas.microsoft.com/winfx/2006/xaml')
@@ -1461,14 +1635,14 @@ function Show-Finder {
             $script:Settings.Serial = $serial
             Show-MsMessage ''
             $script:Finder.ui.MsResults.ItemsSource = $null
-            $script:Finder.ui.MsProgressText.Text = 'Searching Microsoft...'
+            $script:Finder.ui.MsProgressText.Text = (Get-UiText 'Searching Microsoft...')
             $script:MsSync.Commands.Enqueue(@{ Name = 'search'; ProductValue = $p.value; ProductText = $p.text; Serial = $serial })
         })
     $f.OfficialPage.Add_Click({
             Start-Process 'https://support.microsoft.com/en-us/surface-recovery-image'
         })
     $f.PauseDownload.Add_Click({
-            $command = if ($script:Finder.ui.PauseDownload.Content -eq 'Resume') { 'resume-download' } else { 'pause-download' }
+            $command = if ($script:Finder.ui.PauseDownload.Content -eq (Get-UiText 'Resume')) { 'resume-download' } else { 'pause-download' }
             $script:MsSync.Commands.Enqueue(@{ Name = $command })
         })
     $f.MsDownload.Add_Click({
@@ -1482,6 +1656,8 @@ function Show-Finder {
             $script:TransferEvent = $null
             Show-MsMessage ''
             $script:MsDownloading = $true
+            $ui.Confirm.Clear()
+            Update-Ui
             $script:Finder.ui.MsProgressText.Text = "Starting download: $($link.text)"
             $script:MsSync.Commands.Enqueue(@{ Name = 'download'; Url = $link.href; ExpectedHash = $expected })
             Update-FinderUi
@@ -1496,7 +1672,7 @@ function Show-Finder {
     $f.Results.Add_SelectionChanged({ Update-FinderUi })
     $useLocal = {
         $sel = $script:Finder.ui.Results.SelectedItem
-        if (-not $sel -or -not $sel.Usable -or $script:Busy) { return }
+        if (-not $sel -or -not $sel.Usable -or $script:Busy -or $script:MsDownloading) { return }
         $ui.ImagePath.Text = $sel.Path
         $script:Finder.Window.Close()
         if (-not $script:Busy) { Start-Prepare }
@@ -1506,7 +1682,7 @@ function Show-Finder {
     $f.Rescan.Add_Click({ $script:LocalImages = @(); $script:Finder.ui.Results.ItemsSource = $null; Start-LocalScan })
     $f.AddFolder.Add_Click({
             $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-            $dlg.Description = 'Search this folder (and 4 levels below) for recovery images'
+            $dlg.Description = (Get-UiText 'Search this folder (and 4 levels below) for recovery images')
             if ($dlg.ShowDialog() -eq 'OK') { Start-LocalScan -Roots @([pscustomobject]@{ Path = $dlg.SelectedPath; Depth = 4 }) }
         })
     $f.CloseFinder.Add_Click({ $script:Finder.Window.Close() })
@@ -1547,7 +1723,7 @@ function Set-ThemeBrushes {
     $View.Resources['AlertEdgeBrush'] = New-Brush '#FECACA'
 }
 function Update-Theme {
-    $choice = $ui.Theme.SelectedItem.Content
+    $choice = $ui.Theme.SelectedItem.Tag
     $script:Dark = $choice -eq 'Dark'
     if ($choice -eq 'System') {
         $personalize = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -ErrorAction SilentlyContinue
@@ -1581,7 +1757,7 @@ function Restore-Window {
     $window.Width = [math]::Min($window.Width, $area.Width)
     $window.Height = [math]::Min($window.Height, $area.Height)
     if ($RenderPreview) {
-        $window.Height = if ($PreviewExpert) { 1220 } else { 910 }
+        $window.Height = if ($PreviewExpert) { 1300 } else { 940 }
         return
     }
     $bounds = $script:Settings.Bounds
@@ -1600,6 +1776,9 @@ function Restore-Window {
     if ($script:Settings.Maximized) { $window.WindowState = 'Maximized' }
 }
 Restore-Window
+$script:Labels = @(Get-TranslatedControls $window)
+$language = if ($RenderPreview) { $PreviewLanguage } else { $script:Settings.Language }
+$ui.UiLanguage.SelectedIndex = if ($language -eq 'BG') { 1 } else { 0 }
 $theme = if ($RenderPreview) { $PreviewTheme } else { $script:Settings.Theme }
 $ui.Theme.SelectedIndex = switch ($theme) { 'Light' { 1 } 'Dark' { 2 } default { 0 } }
 $ui.Expert.IsChecked = if ($RenderPreview) { [bool]$PreviewExpert } else { [bool]$script:Settings.Expert }
@@ -1607,6 +1786,7 @@ Update-ExpertMode
 if ($script:Settings.ContainsKey('Console')) { $ui.Console.IsExpanded = [bool]$script:Settings.Console }
 Set-ThemeBrushes $window
 $ui.Theme.Add_SelectionChanged({ Update-Theme })
+$ui.UiLanguage.Add_SelectionChanged({ Update-Language })
 $ui.Expert.Add_Click({ Update-ExpertMode })
 $ui.Expert.IsEnabled = -not $script:Busy
 
@@ -1642,20 +1822,20 @@ Update-WorkFree
 
 $ui.BrowseFile.Add_Click({
         $dlg = New-Object Microsoft.Win32.OpenFileDialog
-        $dlg.Title = 'Select the Surface recovery image'
+        $dlg.Title = (Get-UiText 'Select the Surface recovery image')
         $dlg.Filter = 'Surface recovery image (*.zip;*.wim;*.swm;*.esd)|*.zip;*.wim;*.swm;*.esd|All files (*.*)|*.*'
         if ($dlg.ShowDialog($window)) { $ui.ImagePath.Text = $dlg.FileName }
     })
 
 $ui.BrowseFolder.Add_Click({
         $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-        $dlg.Description = 'Select the extracted recovery image folder (or the recovery USB drive)'
+        $dlg.Description = (Get-UiText 'Select the extracted recovery image folder (or the recovery USB drive)')
         if ($dlg.ShowDialog() -eq 'OK') { $ui.ImagePath.Text = $dlg.SelectedPath }
     })
 
 $ui.BrowseWork.Add_Click({
         $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-        $dlg.Description = 'Folder for the extracted image (about 20 GB free needed)'
+        $dlg.Description = (Get-UiText 'Folder for the extracted image (about 20 GB free needed)')
         if ($dlg.ShowDialog() -eq 'OK') { $ui.WorkDir.Text = Join-Path $dlg.SelectedPath 'OrclSSDFlash-work' }
     })
 
@@ -1665,7 +1845,7 @@ $ui.ImagePath.Add_TextChanged({
         $exists = $false
         if ($p -and -not $RenderPreview) { try { $exists = Test-Path -LiteralPath $p } catch { } }
         if ($exists -and -not $script:Prepared) {
-            $ui.ImageInfo.Text = 'Click Load image to read the image.'
+            $ui.ImageInfo.Text = (Get-UiText 'Click Load image to read the image.')
         }
         Update-Ui
     })
@@ -1680,15 +1860,18 @@ $ui.DeviceProfile.Add_SelectionChanged({
     })
 
 $ui.Confirm.Add_TextChanged({ Update-Ui })
+foreach ($option in $ui.TakeOffline, $ui.Verify, $ui.BootEx) {
+    $option.Add_Click({ $ui.Confirm.Clear() })
+}
 $ui.RecoverySize.Add_TextChanged({ $ui.Confirm.Text = ''; Update-Ui; Update-LayoutPreview })
 $ui.Diagnostics.Add_Click({
         $disk = $script:SelectedDisk
-        if ($script:Busy -or -not $disk -or -not $disk.Eligible) { return }
-        $prompt = "Check disk $($disk.Number) - $($disk.FriendlyName) ($($disk.SizeText)).`n`nInclude a short read-only test?`nYes - read three 1 MiB samples and show health counters.`nNo - show health counters only."
+        if ($RenderPreview -or $script:Busy -or -not $disk -or -not $disk.Eligible) { return }
+        $prompt = (Get-UiText "Check disk {0} - {1} ({2}).`n`nInclude a short read-only test?`nYes - read three 1 MiB samples and show health counters.`nNo - show health counters only.") -f $disk.Number,$disk.FriendlyName,$disk.SizeText
         $choice = [Windows.MessageBox]::Show($window, $prompt, 'SSD health', 'YesNoCancel', 'Question', 'No')
         if ($choice -eq 'Cancel' -or $script:Busy -or $script:SelectedDisk -ne $disk) { return }
         $ui.Confirm.Text = ''
-        $ui.Status.Text = 'Reading drive health...'
+        $ui.Status.Text = (Get-UiText 'Reading drive health...')
         Start-Worker 'diagnostics' @{
             DiskNumber = [int]$disk.Number
             DiskFingerprint = $disk.Fingerprint
@@ -1761,20 +1944,21 @@ function Show-ServiceCenter {
 '@
     $dialog = [Windows.Markup.XamlReader]::Load([Xml.XmlNodeReader]::new($markup))
     Set-ThemeBrushes $dialog
+    Set-TranslatedControls @(Get-TranslatedControls $dialog)
     $dialog.Owner = $window
     $dialog.MaxHeight = [Windows.SystemParameters]::WorkArea.Height
     $disk = $script:SelectedDisk
     $tools = $dialog.FindName('Tools')
     $tools.IsEnabled = $disk -and $disk.Eligible
-    $dialog.FindName('Target').Text = if ($tools.IsEnabled) { "Disk $($disk.Number) | $($disk.FriendlyName) | $($disk.SerialNumber)" } else { 'Select a disk in the main window to use offline tools.' }
+    $dialog.FindName('Target').Text = if ($tools.IsEnabled) { "Disk $($disk.Number) | $($disk.FriendlyName) | $($disk.SerialNumber)" } else { Get-UiText 'Select a disk in the main window to use offline tools.' }
     $dialog.FindName('History').ItemsSource = @(Get-OrclHistory)
     $profiles = $dialog.FindName('Profiles')
     $profiles.ItemsSource = @($script:Settings.Profiles | Where-Object { $_ } | ForEach-Object Name)
     $dialog.FindName('Save').Add_Click({
         $name = $profiles.Text.Trim()
-        if ($name.Length -lt 1 -or $name.Length -gt 48) { [void][Windows.MessageBox]::Show($dialog,'Enter a name of 1 to 48 characters.'); return }
+        if ($name.Length -lt 1 -or $name.Length -gt 48) { [void][Windows.MessageBox]::Show($dialog,(Get-UiText 'Enter a name of 1 to 48 characters.')); return }
         if ($null -eq (Get-RecoverySize)) {
-            [void][Windows.MessageBox]::Show($dialog,'Enter a valid recovery partition size before saving.')
+            [void][Windows.MessageBox]::Show($dialog,(Get-UiText 'Enter a valid recovery partition size before saving.'))
             return
         }
         $profile = [pscustomobject]@{
@@ -1792,7 +1976,7 @@ function Show-ServiceCenter {
         $profile = $script:Settings.Profiles | Where-Object Name -eq $profiles.Text | Select-Object -First 1
         if (-not $profile) { return }
         $model = $ui.DeviceProfile.Items | Where-Object Content -eq $profile.Device | Select-Object -First 1
-        if (-not $model) { [void][Windows.MessageBox]::Show($dialog,'The saved device profile is unavailable.'); return }
+        if (-not $model) { [void][Windows.MessageBox]::Show($dialog,(Get-UiText 'The saved device profile is unavailable.')); return }
         $ui.DeviceProfile.SelectedItem = $model
         $ui.BootEx.IsChecked = [bool]$profile.BootEx
         $ui.Verify.IsChecked = [bool]$profile.Verify
@@ -1822,10 +2006,9 @@ function Show-ServiceCenter {
                 finally { $folder.Dispose() }
             }
             if ($sender.Tag -like 'Repair*') {
-                $question = "$($sender.Content) will modify disk $($disk.Number), $($disk.FriendlyName), serial $($disk.SerialNumber). Continue?"
-                if ([Windows.MessageBox]::Show($dialog,$question,'Confirm repair','YesNo','Warning','No') -ne 'Yes') { return }
+                $question = (Get-UiText '{0} will modify disk {1}, {2}, serial {3}. Continue?') -f $sender.Content,$disk.Number,$disk.FriendlyName,$disk.SerialNumber
+                if ([Windows.MessageBox]::Show($dialog,$question,(Get-UiText 'Confirm repair'),'YesNo','Warning','No') -ne 'Yes') { return }
             }
-            if ($script:Busy -or $script:SelectedDisk -ne $disk) { $dialog.Close(); return }
             if ($script:Busy -or $script:SelectedDisk -ne $disk) { $dialog.Close(); return }
             $dialog.Close()
             $ui.Confirm.Clear()
@@ -1877,13 +2060,13 @@ $ui.DryRun.Add_Click({
         }
     })
 $ui.Flash.Add_Click({
-        if ($script:Busy -or -not $ui.Flash.IsEnabled) { return }
+        if ($RenderPreview -or $script:Busy -or -not $ui.Flash.IsEnabled) { return }
         $disk = $script:SelectedDisk
         $img = $ui.Editions.SelectedItem
         if (-not $disk -or -not $img -or -not $script:Prepared) { return }
-        $msg = "ALL DATA on this disk will be permanently erased:`n`n    Disk {0}: {1}`n    {2}, {3}, serial {4}`n`nIt will receive:`n    {5}`n`nContinue?" -f `
+        $msg = (Get-UiText "ALL DATA on this disk will be permanently erased:`n`n    Disk {0}: {1}`n    {2}, {3}, serial {4}`n`nIt will receive:`n    {5}`n`nContinue?") -f `
             $disk.Number, $disk.FriendlyName, $disk.SizeText, $disk.BusType, $disk.SerialNumber, $img.Label
-        if ($disk.DataWarning) { $msg = $disk.DataWarning + "`n`n" + $msg }
+        if ($disk.DataWarning) { $msg = (Get-UiText $disk.DataWarning) + "`n`n" + $msg }
         if ((Show-Message $msg 'Warning' 'YesNo') -ne 'Yes') { $ui.Confirm.Text = ''; return }
         # Modal dialogs still process device notifications and completed downloads.
         if ($script:Busy -or -not $ui.Flash.IsEnabled -or $script:SelectedDisk -ne $disk -or $ui.Editions.SelectedItem -ne $img) { return }
@@ -1905,10 +2088,11 @@ $ui.Flash.Add_Click({
     })
 
 $ui.Cancel.Add_Click({
-        $text = if ($script:Mode -eq 'flash') { "Stop flashing now?`n`nThe SSD will be left incomplete and must be flashed again." } else { 'Stop the current operation?' }
-        if ((Show-Message $text 'Question' 'YesNo') -eq 'Yes') {
+        $current = $script:Worker
+        $text = if ($script:Mode -eq 'flash') { "Stop flashing now?`n`nThe SSD will be left incomplete and must be flashed again." } else { Get-UiText 'Stop the current operation?' }
+        if ((Show-Message $text 'Question' 'YesNo') -eq 'Yes' -and $current -and $current -eq $script:Worker) {
             $script:Sync.Cancel = $true
-            $ui.Status.Text = 'Cancelling...'
+            $ui.Status.Text = (Get-UiText 'Cancelling...')
             $ui.Cancel.IsEnabled = $false
         }
     })
@@ -1921,26 +2105,82 @@ $ui.OpenLogs.Add_Click({
         Start-Process explorer.exe -ArgumentList "`"$dir`""
     })
 $ui.GetImage.Add_Click({ Show-Finder })
-$ui.Help.Add_Click({
-        Show-Message ("How to use OrclSSDFlash`n`n" +
-            "1. Download the matching Surface recovery image from Microsoft (needs a device serial number). Keep it as a .zip.`n" +
-            "2. Put the compatible NVMe SSD in a USB NVMe enclosure (or a free M.2 slot) and connect it.`n" +
-            "3. Pick the .zip, click Load image, select the SSD, type ERASE and click Erase and Flash SSD.`n" +
-            "4. When done, install the SSD in your Surface and power on. Windows setup starts on first boot.`n`n" +
-            "To flash several SSDs, keep the app open: the loaded image is reused, so just plug in the next SSD, select it and flash again.`n`n" +
-            "Notes`n" +
-            "- Check the exact Surface model and processor. Several Surface models ship in ARM64 and x64 variants.`n" +
-            "- Check the service guide for SSD compatibility. Hover over the selected model for details.`n" +
-            "- The disk running this PC's Windows can never be selected.`n" +
-            "- Logs: $(Split-Path -Parent $script:LogFile)") | Out-Null
-    })
+function Show-Guide {
+    if ($script:Busy -or $RenderPreview) { return }
+    [xml]$guideXml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Width="560" Height="390"
+        WindowStartupLocation="CenterOwner" ResizeMode="CanResize" MinWidth="460" MinHeight="330"
+        Background="{DynamicResource CanvasBrush}" Foreground="{DynamicResource InkBrush}" FontFamily="Segoe UI" FontSize="14">
+    <DockPanel Margin="24">
+        <StackPanel DockPanel.Dock="Bottom">
+            <CheckBox x:Name="Auto" Content="Check GitHub for new releases at startup" Foreground="{DynamicResource InkBrush}" Margin="0,8,0,16"/>
+            <DockPanel LastChildFill="False">
+                <Button x:Name="Check" Content="Check for updates" DockPanel.Dock="Left" Padding="10,6"/>
+                <Button x:Name="Next" DockPanel.Dock="Right" MinWidth="88" Padding="10,6" IsDefault="True"/>
+                <Button x:Name="Back" DockPanel.Dock="Right" MinWidth="88" Padding="10,6" Margin="0,0,8,0" Content="Back"/>
+            </DockPanel>
+        </StackPanel>
+        <ComboBox x:Name="Locale" DockPanel.Dock="Top" HorizontalAlignment="Right" Width="74" AutomationProperties.Name="Language">
+            <ComboBoxItem Content="EN"/><ComboBoxItem Content="BG"/>
+        </ComboBox>
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <StackPanel>
+                <TextBlock x:Name="Heading" TextWrapping="Wrap" FontSize="22" FontWeight="SemiBold" Margin="0,8,0,12"/>
+                <TextBlock x:Name="Body" TextWrapping="Wrap" LineHeight="22"/>
+            </StackPanel>
+        </ScrollViewer>
+    </DockPanel>
+</Window>
+'@
+    $guide = [Windows.Markup.XamlReader]::Load([Xml.XmlNodeReader]::new($guideXml))
+    $guide.Owner = $window
+    Set-ThemeBrushes $guide
+    $pages = @(
+        ,@('Choose a recovery image','Select the exact Surface model and processor. Find the Microsoft recovery ZIP using the device serial number, or open a local ZIP, WIM, ESD or SWM. Select Load image and check the edition and architecture.')
+        ,@('Check the target drive','Connect the SSD and select it by model, size and serial number. Health shows the available drive counters. Use Dry run to review the commands. Expert mode includes virtual disk testing and deployment options.')
+        ,@('Write and verify','Back up the selected drive first. Typing ERASE and confirming the write removes all its partitions and files. Review the report before installing the SSD. For USB, use Safely Remove Hardware or shut down the PC before unplugging.')
+    )
+    $guideLabels = @(Get-TranslatedControls $guide)
+    $state = @{ Page=0; Manual=$false }
+    $auto = $guide.FindName('Auto')
+    $auto.IsChecked = $script:Settings.CheckUpdates -is [bool] -and $script:Settings.CheckUpdates
+    $locale = $guide.FindName('Locale')
+    $locale.SelectedIndex = $ui.UiLanguage.SelectedIndex
+    $drawPage = {
+        Set-TranslatedControls $guideLabels
+        $guide.Title = Get-UiText 'Welcome to OrclSSDFlash'
+        $guide.FindName('Heading').Text = '{0}/3   {1}' -f ($state.Page + 1), (Get-UiText $pages[$state.Page][0])
+        $guide.FindName('Body').Text = Get-UiText $pages[$state.Page][1]
+        $guide.FindName('Back').IsEnabled = $state.Page -gt 0
+        $guide.FindName('Next').Content = if ($state.Page -eq 2) { Get-UiText 'Finish' } else { Get-UiText 'Next' }
+    }
+    $locale.Add_SelectionChanged({ $ui.UiLanguage.SelectedIndex = $locale.SelectedIndex; & $drawPage })
+    $guide.FindName('Back').Add_Click({ $state.Page--; & $drawPage })
+    $guide.FindName('Next').Add_Click({
+            if ($state.Page -eq 2) { $guide.Close(); return }
+            $state.Page++
+            & $drawPage
+        })
+    $guide.FindName('Check').Add_Click({ $state.Manual = $true; $guide.Close() })
+    & $drawPage
+    [void]$guide.ShowDialog()
+    $script:Settings.CheckUpdates = [bool]$auto.IsChecked
+    $script:Settings.GuideSeen = $true
+    Save-Settings
+    if ($state.Manual) { Start-UpdateCheck }
+}
+
+
+$ui.Help.Add_Click({ Show-Guide })
 
 $window.Add_Closing({
         param($sender, $e)
         if ($script:Busy) {
-            $text = if ($script:Mode -eq 'flash') { "Flashing is in progress. Cancel it and exit?`n`nThe SSD will be left incomplete." } else { 'An operation is in progress. Cancel it and exit?' }
+            $current = $script:Worker
+            $text = if ($script:Mode -eq 'flash') { "Flashing is in progress. Cancel it and exit?`n`nThe SSD will be left incomplete." } else { Get-UiText 'An operation is in progress. Cancel it and exit?' }
             $e.Cancel = $true
-            if ((Show-Message $text 'Warning' 'YesNo') -eq 'Yes') {
+            if ((Show-Message $text 'Warning' 'YesNo') -eq 'Yes' -and $current -and $current -eq $script:Worker) {
                 $script:Sync.Cancel = $true
                 $script:CloseWhenDone = $true
                 $ui.Status.Text = 'Cancelling, will close when stopped...'
@@ -1951,24 +2191,36 @@ $window.Add_Closing({
             if ((Show-Message 'A recovery image is still downloading. Stop the download and exit?' 'Warning' 'YesNo') -ne 'Yes') { $e.Cancel = $true; return }
         }
         if ($RenderPreview) { return }
+        if ($script:Busy) { $e.Cancel = $true; return }
+        Stop-Background $script:ScanWorker
+        Stop-Background $script:UpdateWorker
         Stop-MsSession -WaitMs 4000
         Save-Settings
-        if ($ui.CleanupOnExit.IsChecked -and $script:Prepared -and $script:Prepared.Extracted -and (Test-Path -LiteralPath $script:Prepared.ExtractDir)) {
-            Write-UiLogFile "Deleting extracted files in $($script:Prepared.ExtractDir)"
-            Remove-Item -LiteralPath $script:Prepared.ExtractDir -Recurse -Force -ErrorAction SilentlyContinue
+        if ($ui.CleanupOnExit.IsChecked) {
+            foreach ($source in $script:SessionImages) {
+                try { Remove-OrclExtractedImage $source }
+                catch { Write-UiLogFile "Work folder retained: $($_.Exception.Message)" }
+            }
         }
     })
 
 # Refresh the disk list shortly after any device arrival/removal (WM_DEVICECHANGE).
 $deviceTimer = New-Object Windows.Threading.DispatcherTimer
 $deviceTimer.Interval = [TimeSpan]::FromMilliseconds(1500)
-$deviceTimer.Add_Tick({ $deviceTimer.Stop(); Update-Disks })
+$deviceTimer.Add_Tick({
+        $deviceTimer.Stop()
+        if ($script:Busy) { $script:DiskRefreshPending = $true }
+        else { Update-Disks }
+    })
 $window.Add_SourceInitialized({
         $hwnd = (New-Object Windows.Interop.WindowInteropHelper $window).Handle
         $src = [Windows.Interop.HwndSource]::FromHwnd($hwnd)
         $src.AddHook([Windows.Interop.HwndSourceHook] {
                 param($h, $msg, $wParam, $lParam, [ref]$handled)
-                try { if (-not $RenderPreview -and $msg -eq 0x0219 -and -not $script:Busy) { $deviceTimer.Stop(); $deviceTimer.Start() } } catch { }
+                if (-not $RenderPreview -and $msg -eq 0x0219) {
+                    if ($script:Busy) { $script:DiskRefreshPending = $true }
+                    else { $deviceTimer.Stop(); $deviceTimer.Start() }
+                }
                 [IntPtr]::Zero
             })
     })
@@ -1979,15 +2231,18 @@ $pump.Add_Tick({ Invoke-QueuePump })
 
 #endregion
 
+Update-Language
 if (-not $RenderPreview) { Add-Log "OrclSSDFlash $AppVersion started. Log file: $script:LogFile" }
 if ($RenderPreview) {
     $demoNumber = if ($PreviewDisk -ge 0) { $PreviewDisk } else { 1 }
     $demoImage = [pscustomobject]@{ Index=1; Label='Windows 11 Home (ARM64)'; Name='Windows 11 Home'; Architecture='arm64'; SizeBytes=22GB; Languages=@('en-US') }
     $ui.ImagePath.Text = 'D:\Recovery\SurfaceLaptop7_ARM64.zip'
     $ui.WorkDir.Text = 'D:\Recovery\Work'
+    $script:Prepared = [pscustomobject]@{Images=@($demoImage); Extracted=$false}
+    $script:PreparedFor = $ui.ImagePath.Text
     $ui.Editions.ItemsSource = @($demoImage)
     $ui.Editions.SelectedIndex = 0
-    $ui.Status.Text = 'Preview with sample data'
+    $ui.Status.Text = (Get-UiText 'Preview with sample data')
     $script:DiskList = @([pscustomobject]@{
         Number=$demoNumber; FriendlyName='Example NVMe 2230'; BusType='USB'; PartitionStyle='RAW'; Size=512GB; SizeText='512 GB'
         SerialNumber='DEMO-001'; Eligible=$true; Status='Available'; IsOffline=$false
@@ -2028,6 +2283,12 @@ if ($RenderPreview) {
     return
 }
 
+$window.Add_ContentRendered({
+        if ($script:StartupHandled) { return }
+        $script:StartupHandled = $true
+        if ($script:Settings.GuideSeen -ne $true) { Show-Guide }
+        elseif ($script:Settings.CheckUpdates -is [bool] -and $script:Settings.CheckUpdates) { Start-UpdateCheck -Automatic }
+    })
 $pump.Start()
 try { [void]$window.ShowDialog() }
 finally {

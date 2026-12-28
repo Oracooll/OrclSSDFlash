@@ -22,6 +22,7 @@ InModuleScope FlashEngine {
         Mock Get-OrclFreeDriveLetter { 'Z','Y','X' }
         Mock Initialize-OrclTargetDisk {}
         Mock Assert-OrclVolumeOwner {}
+        Mock Assert-OrclWriteIdentity {}
         Mock Install-OrclImage { Write-OrclEvent progress 'Applying Windows image' -Percent 50 }
         Mock Set-OrclBootFiles { 'arm64' }
         Mock Set-OrclRecovery { $true }
@@ -67,6 +68,13 @@ InModuleScope FlashEngine {
             $report = Invoke-OrclFlash -DiskNumber 991 -DiskFingerprint 'unit-test' -Prepared $source -RequiredArch arm64 -WorkDir $TestDrive
             $report.Status | Should Be 'Partial'
             $report.TakenOffline | Should Be $false
+        }
+        It 'stops after a hot-swap before applying Windows' {
+            Mock Assert-OrclWriteIdentity { throw 'Target changed' }
+            { Invoke-OrclFlash -DiskNumber 991 -DiskFingerprint 'unit-test' -Prepared $source -RequiredArch arm64 -WorkDir $TestDrive } | Should Throw 'Target changed'
+            Assert-MockCalled Install-OrclImage -Times 0 -Exactly -Scope It
+            Assert-MockCalled Set-OrclBootFiles -Times 0 -Exactly -Scope It
+            $script:OrclProgressState | Should BeNullOrEmpty
         }
     }
 }

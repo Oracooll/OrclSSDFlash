@@ -138,6 +138,7 @@ function Invoke-OrclNative {
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
+    Test-OrclCancel
     $proc = [Diagnostics.Process]::Start($psi)
     $errTask = $proc.StandardError.ReadToEndAsync()
 
@@ -164,7 +165,14 @@ function Invoke-OrclNative {
     }
 
     try {
-        while (($n = $proc.StandardOutput.Read($buffer, 0, $buffer.Length)) -gt 0) {
+        while ($true) {
+            $read = $proc.StandardOutput.ReadAsync($buffer, 0, $buffer.Length)
+            while (-not $read.IsCompleted) {
+                Test-OrclCancel
+                Start-Sleep -Milliseconds 100
+            }
+            $n = $read.GetAwaiter().GetResult()
+            if ($n -eq 0) { break }
             for ($i = 0; $i -lt $n; $i++) {
                 $c = $buffer[$i]
                 if ($c -eq "`r" -or $c -eq "`n") { . $flush } else { [void]$segment.Append($c) }
@@ -175,7 +183,7 @@ function Invoke-OrclNative {
             }
         }
         . $flush
-        $proc.WaitForExit()
+        while (-not $proc.WaitForExit(100)) { Test-OrclCancel }
     }
     finally {
         if (-not $proc.HasExited) { Stop-OrclProcessTree $proc }
@@ -240,7 +248,9 @@ function Find-OrclZipImageEntry {
     $dirs = @($hits | Select-Object -ExpandProperty Directory -Unique)
     $dir = $dirs | Where-Object { $_ -match '(^|[/\\])sources$' } | Select-Object -First 1
     if (-not $dir) { $dir = $dirs[0] }
-    @($hits | Where-Object { $_.Directory -eq $dir } | Sort-Object Name)
+    $selected = @($hits | Where-Object { $_.Directory -eq $dir } | Sort-Object Name)
+    if (@($selected | Group-Object Name | Where-Object Count -gt 1).Count) { throw 'Duplicate install filenames in archive.' }
+    $selected
 }
 
 # Picks the primary image file (and SWM pattern) from a set of file names.
@@ -299,8 +309,9 @@ function Expand-OrclZipImage {
             Write-OrclEvent cmd "[ZipFile]::OpenRead('$ZipPath').GetEntry('$($e.FullName)') -> '$target'"
             $partial = "$target.partial"
             $in = $zip.GetEntry($e.FullName).Open()
-            $out = [IO.File]::Create($partial)
+            $out = $null
             try {
+                $out = [IO.File]::Create($partial)
                 while (($n = $in.Read($buffer, 0, $buffer.Length)) -gt 0) {
                     $out.Write($buffer, 0, $n)
                     $done += $n
@@ -312,7 +323,11 @@ function Expand-OrclZipImage {
                     }
                 }
             }
-            finally { $out.Dispose(); $in.Dispose() }
+            finally {
+                if ($out) { $out.Dispose() }
+                $in.Dispose()
+            }
+            if ((Get-Item -LiteralPath $partial).Length -ne $e.Length) { throw "Incomplete image: $($e.Name)" }
             Move-Item -LiteralPath $partial -Destination $target -Force
         }
     }
@@ -391,6 +406,7 @@ function Initialize-OrclImageSource {
     $item = Get-Item -LiteralPath $Path
     $extracted = $false
     $extractDir = $null
+    $paths = @()
 
     if ($item.PSIsContainer) {
         Write-OrclEvent status "Searching $Path for install image"
@@ -403,11 +419,18 @@ function Initialize-OrclImageSource {
         $sel = Select-OrclImageFile -Paths @($files | Where-Object { $_.DirectoryName -eq $dir } | ForEach-Object FullName)
     }
     elseif ($item.Extension -ieq '.zip') {
-        $stamp = '{0}-{1}' -f [IO.Path]::GetFileNameWithoutExtension($item.Name), $item.Length
-        $extractDir = Join-Path $WorkDir ($stamp -replace '[^\w.-]', '_')
+        # Isolate archives even when two ZIPs share the same filename and length.
+        $extractDir = Join-Path $WorkDir ('OrclImage-' + [guid]::NewGuid().ToString('N'))
         Write-OrclEvent status 'Extracting install image from recovery ZIP'
-        $paths = Expand-OrclZipImage -ZipPath $item.FullName -Destination $extractDir
-        $sel = Select-OrclImageFile -Paths $paths
+        $expected = @(Find-OrclZipImageEntry $item.FullName | ForEach-Object { Join-Path $extractDir $_.Name })
+        try {
+            $paths = Expand-OrclZipImage -ZipPath $item.FullName -Destination $extractDir
+            $sel = Select-OrclImageFile -Paths $paths
+        }
+        catch {
+            Remove-OrclExtractedImage @{Extracted=$true; ExtractDir=$extractDir; ExtractedFiles=$expected}
+            throw
+        }
         $extracted = $true
     }
     elseif ($item.Name -match '\.(wim|esd|swm)$') {
@@ -426,7 +449,11 @@ function Initialize-OrclImageSource {
 
     Write-OrclEvent status 'Reading image metadata'
     Write-OrclEvent log "Image file: $($sel.ImageFile)"
-    $images = @(Get-OrclImageInfo -ImageFile $sel.ImageFile)
+    try { $images = @(Get-OrclImageInfo -ImageFile $sel.ImageFile) }
+    catch {
+        if ($extracted) { Remove-OrclExtractedImage @{Extracted=$true; ExtractDir=$extractDir; ExtractedFiles=$paths} }
+        throw
+    }
     foreach ($i in $images) { Write-OrclEvent log "Found $($i.Label), $([math]::Round($i.SizeBytes / 1GB, 1)) GB" }
     [pscustomobject]@{
         SourcePath = $item.FullName
@@ -434,6 +461,7 @@ function Initialize-OrclImageSource {
         SwmPattern = $sel.SwmPattern
         Extracted  = $extracted
         ExtractDir = $extractDir
+        ExtractedFiles = @($paths)
         Images     = $images
     }
 }
@@ -979,10 +1007,22 @@ function Write-OrclDownloadState {
     })
 }
 
+function Test-OrclRecoveryUrl {
+    param([string]$Url)
+    $uri = $null
+    [uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri) -and
+        $uri.Scheme -eq 'https' -and $uri.IsDefaultPort -and -not $uri.UserInfo -and
+        $uri.Host -match '(^|\.)microsoft\.com$'
+}
+
 function Test-OrclDownloadCancel {
     Test-OrclCancel
-    if ($script:Control -and $script:Control.Commands) {
+    if ($script:Control -and $script:Control.ContainsKey('Commands') -and $script:Control.Commands) {
         $next = $null
+        while ($script:Control.Commands.TryPeek([ref]$next) -and $next.Name -in 'show','pause-download','resume-download') {
+            # During verification a stale pause/show command must not hide a cancel.
+            [void]$script:Control.Commands.TryDequeue([ref]$next)
+        }
         if ($script:Control.Commands.TryPeek([ref]$next) -and $next.Name -eq 'cancel-download') {
             [void]$script:Control.Commands.TryDequeue([ref]$next)
             throw [OperationCanceledException]::new('Download cancelled.')
@@ -1058,14 +1098,14 @@ function Receive-OrclBitsImage {
             $job = Start-BitsTransfer -Source $Uri.AbsoluteUri -Destination $tmp -Asynchronous -Priority Foreground -DisplayName 'OrclSSDFlash recovery image' -RetryInterval 60 -RetryTimeout 240 -ErrorAction Stop
             $spaceChecked = $false
             while ($true) {
-                Test-OrclDownloadCancel
+                Test-OrclCancel
                 $job = Get-BitsTransfer -JobId $job.JobId -ErrorAction Stop
                 if ($job.JobState -eq 'Transferred') {
                     Complete-BitsTransfer -BitsJob $job -ErrorAction Stop
                     $job = $null
                     break
                 }
-                if ($job.JobState -in 'Error','Cancelled','Acknowledged') { throw 'Transfer unavailable.' }
+                if ($job.JobState -in 'Error','Cancelled','Canceled','Acknowledged') { throw 'Transfer unavailable.' }
                 $total = if ([decimal]$job.BytesTotal -gt [long]::MaxValue) { 0 } else { [long]$job.BytesTotal }
                 if (-not $spaceChecked -and $total -gt 0 -and $Directory -match '^[a-z]:') {
                     $spaceChecked = $true
@@ -1098,7 +1138,10 @@ function Receive-OrclBitsImage {
         Complete-OrclDownload $tmp $Directory $Transfer
     }
     finally {
-        if ($job) { Remove-BitsTransfer -BitsJob $job -Confirm:$false -ErrorAction SilentlyContinue }
+        if ($job) {
+            try { Remove-BitsTransfer -BitsJob $job -Confirm:$false -ErrorAction Stop }
+            catch { Write-OrclEvent warn 'Could not remove the BITS job. Check Windows Background Intelligent Transfer Service.' }
+        }
         if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
     }
 }
@@ -1138,11 +1181,11 @@ function Invoke-OrclMsSession {
                             $lastPoll = [datetime]::MinValue
                         }
                         'download' {
-                            if ($knownLinks -notcontains $cmd.Url) { throw 'That download link is no longer on the Microsoft page. Search again.' }
+                            if ($knownLinks -cnotcontains $cmd.Url) { throw 'That download link is no longer on the Microsoft page. Search again.' }
                             $expectedHash = ([string]$cmd['ExpectedHash']).Trim()
                             if ($expectedHash -and $expectedHash -notmatch '^[a-f0-9]{64}$') { throw 'Enter a 64-digit SHA-256 checksum.' }
                             $uri = [uri]$cmd.Url
-                            if ($uri.Scheme -ne 'https') { throw 'The recovery URL must use HTTPS.' }
+                            if (-not (Test-OrclRecoveryUrl $cmd.Url)) { throw 'Expected a Microsoft HTTPS download URL. Use your browser to download other sources.' }
                             $fileName = [uri]::UnescapeDataString([IO.Path]::GetFileName($uri.AbsolutePath))
                             if ($uri.Host -match '(^|\.)microsoft\.com$') {
                                 $transfer = @{ Name = Get-OrclSafeFileName $fileName -Fallback "$([guid]::NewGuid()).zip"; ExpectedHash = $expectedHash }
@@ -1165,6 +1208,10 @@ function Invoke-OrclMsSession {
                             [void](Invoke-OrclPageScript $s.Page $js)
                         }
                         'cancel-download' {
+                            if ($expectUntil -ne [datetime]::MinValue) {
+                                $expectUntil = [datetime]::MinValue
+                                Write-OrclEvent data 'ms-error' -Data 'Download cancelled before starting.'
+                            }
                             foreach ($g in @($downloads.Keys)) {
                                 if ($downloads[$g].State -eq 'inProgress') {
                                     Invoke-OrclCdp $s.Browser 'Browser.cancelDownload' @{ guid = $g } | Out-Null
@@ -1188,7 +1235,8 @@ function Invoke-OrclMsSession {
             while ($s.Browser.Events.TryDequeue([ref]$raw)) {
                 $ev = $raw | ConvertFrom-Json
                 if ($ev.method -eq 'Browser.downloadWillBegin') {
-                    $requested = (Get-Date) -lt $expectUntil -or $knownLinks -contains $ev.params.url
+                    $requested = (Get-Date) -lt $expectUntil -and (Test-OrclRecoveryUrl $ev.params.url) -and
+                        $ev.params.guid -match '\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z'
                     if (-not $requested) {
                         Write-OrclEvent warn "Blocked a download that was not started from OrclSSDFlash: $($ev.params.suggestedFilename)"
                         try { Invoke-OrclCdp $s.Browser 'Browser.cancelDownload' @{ guid = $ev.params.guid } | Out-Null } catch { }
@@ -1204,11 +1252,11 @@ function Invoke-OrclMsSession {
                     $d = $downloads[$p.guid]
                     if (-not $d) { continue }
                     $d.State = $p.state
-                    if (-not $d.Checked -and $p.totalBytes -gt 0) {
+                    if ($p.state -eq 'inProgress' -and -not $d.Checked -and $p.totalBytes -gt 0) {
                         $d.Checked = $true
                         $free = $null
                         try { $free = (New-Object IO.DriveInfo ([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($DownloadDir)))).AvailableFreeSpace } catch { }
-                        if ($null -ne $free -and $free -lt $p.totalBytes + 1GB) {
+                        if ($null -ne $free -and $free -lt ($p.totalBytes - $p.receivedBytes + 1GB)) {
                             Invoke-OrclCdp $s.Browser 'Browser.cancelDownload' @{ guid = $p.guid } | Out-Null
                             Write-OrclEvent data 'ms-error' -Data ('Not enough space in {0}: the image needs {1:N1} GB.' -f $DownloadDir, ($p.totalBytes / 1GB))
                             continue
@@ -1216,8 +1264,8 @@ function Invoke-OrclMsSession {
                     }
                     if ($p.state -ne 'completed') { Write-OrclDownloadState $d $p.receivedBytes $p.totalBytes $p.state }
                     if ($p.state -eq 'completed') {
+                        $tmp = Join-Path $DownloadDir $p.guid
                         try {
-                            $tmp = Join-Path $DownloadDir $p.guid
                             $final = Complete-OrclDownload $tmp $DownloadDir $d
                             Write-OrclEvent status "Downloaded $final"
                             Write-OrclEvent data 'ms-downloaded' -Data $final
@@ -1281,7 +1329,7 @@ function Get-OrclDiskNumberForPath {
 function Get-OrclProtectedDisk {
     param([string[]]$Paths)
     $protected = @{}
-    $pageFiles = @(Get-CimInstance Win32_PageFileUsage -ErrorAction SilentlyContinue | ForEach-Object Name)
+    $pageFiles = @(Get-CimInstance Win32_PageFileUsage -ErrorAction Stop | ForEach-Object Name)
     foreach ($pf in $pageFiles) {
         foreach ($n in @(Get-OrclDiskNumberForPath $pf)) { $protected[[int]$n] = 'Holds the page file' }
     }
@@ -1329,6 +1377,20 @@ function Enter-OrclDiskLock {
     $handle
 }
 
+function Get-OrclDiskIdentity {
+    param($Disk)
+    '{0}|{1}|{2}' -f $Disk.UniqueId, ([string]$Disk.SerialNumber).Trim(), $Disk.Size
+}
+
+function Assert-OrclWriteIdentity {
+    param([int]$DiskNumber, [string]$Fingerprint)
+    $current = Get-Disk -Number $DiskNumber -ErrorAction Stop
+    if (-not $Fingerprint -or -not $current -or $current.IsBoot -or $current.IsSystem -or
+        (Get-OrclDiskIdentity $current) -ne $Fingerprint) {
+        throw "Disk $DiskNumber changed or is now a system disk. No further changes will be made."
+    }
+}
+
 function Get-OrclDiskCandidate {
     [CmdletBinding()]
     param(
@@ -1337,7 +1399,13 @@ function Get-OrclDiskCandidate {
     )
     $protected = Get-OrclProtectedDisk -Paths $ProtectedPaths
     if ($script:Sink) { Write-OrclEvent cmd 'Get-Disk | Sort-Object Number' }
-    foreach ($d in @(Get-Disk | Sort-Object Number)) {
+    $disks = @(Get-Disk -ErrorAction Stop | Sort-Object Number)
+    $identities = @{}
+    foreach ($d in $disks) {
+        $key = Get-OrclDiskIdentity $d
+        $identities[$key] = 1 + [int]$identities[$key]
+    }
+    foreach ($d in $disks) {
         $reason = $null
         if ($d.IsBoot -or $d.IsSystem) { $reason = 'Windows system disk' }
         elseif ($protected.ContainsKey([int]$d.Number)) { $reason = $protected[[int]$d.Number] }
@@ -1346,6 +1414,7 @@ function Get-OrclDiskCandidate {
         elseif ([string]$d.BusType -eq 'USB' -and $d.LogicalSectorSize -and $d.LogicalSectorSize -ne 512) {
             $reason = "Enclosure reports $($d.LogicalSectorSize)-byte sectors; the Surface would not boot. Use a different USB NVMe enclosure."
         }
+        elseif ($identities[(Get-OrclDiskIdentity $d)] -ne 1) { $reason = 'Ambiguous disk identity' }
         elseif (Test-OrclDynamicDisk $d.Number) { $reason = 'Dynamic disk' }
         elseif (-not (([string]$d.UniqueId).Trim() -or ([string]$d.SerialNumber).Trim())) { $reason = 'Missing disk identity' }
         $serial = if ($d.SerialNumber) { ([string]$d.SerialNumber).Trim() } else { '' }
@@ -1359,7 +1428,7 @@ function Get-OrclDiskCandidate {
             PartitionStyle = [string]$d.PartitionStyle
             SectorSize     = [int]$d.LogicalSectorSize
             IsOffline      = [bool]$d.IsOffline
-            Fingerprint    = '{0}|{1}|{2}' -f $d.UniqueId, $serial, $d.Size
+            Fingerprint    = Get-OrclDiskIdentity $d
             Eligible       = -not $reason
             DataWarning    = if ($reason) { '' } else { Get-OrclDataWarning $d }
             Status         = if ($reason) { $reason } elseif ($d.IsOffline) { 'Available (offline)' } else { 'Available' }
@@ -1383,9 +1452,9 @@ function Assert-OrclSafeTarget {
     if (-not $disk.Eligible) { throw "Disk $DiskNumber cannot be used: $($disk.Status)." }
     # Catch protected paths reached through folder mount points or other non-letter access paths.
     $mounts = @(Get-Partition -DiskNumber $DiskNumber -ErrorAction SilentlyContinue | ForEach-Object { $_.AccessPaths } |
-            Where-Object { $_ -and $_ -notmatch '^\\\\\?\\' })
+            Where-Object { $_ })
     foreach ($p in @($ProtectedPaths | Where-Object { $_ })) {
-        try { $full = [IO.Path]::GetFullPath($p) } catch { continue }
+        try { $full = [IO.Path]::GetFullPath($p) } catch { throw "Cannot validate protected path $p." }
         foreach ($m in $mounts) {
             if ($full.StartsWith($m.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -or $full.TrimEnd('\') -ieq $m.TrimEnd('\')) {
                 throw "Disk $DiskNumber holds $p. Choose another disk."
@@ -1504,6 +1573,10 @@ function New-OrclDiskpartScript {
         [int]$EfiSizeMB = 260,
         [int]$RecoverySizeMB = 1024
     )
+    $letters = @($SystemLetter, $WindowsLetter, $RecoveryLetter)
+    if ($DiskNumber -lt 0 -or ($letters -notmatch '\A[a-z]\z') -or @($letters | Sort-Object -Unique).Count -ne 3) {
+        throw 'DiskPart requires a valid disk number and three distinct drive letters.'
+    }
     # Microsoft's reference UEFI layout: ESP, MSR, Windows, WinRE at the end of the disk.
     # The recovery partition is typed/hidden later, after WinRE has been copied into it.
     @(
@@ -1531,7 +1604,7 @@ function New-OrclDiskpartScript {
 function Invoke-OrclDiskpart {
     param([Parameter(Mandatory)][string]$Script)
     $file = Join-Path ([IO.Path]::GetTempPath()) ('orclssdflash-{0}.txt' -f [guid]::NewGuid())
-    Set-Content -LiteralPath $file -Value $Script -Encoding ASCII
+    Set-Content -LiteralPath $file -Value $Script -Encoding ASCII -ErrorAction Stop
     foreach ($l in ($Script -split "`r?`n")) { Write-OrclEvent log "  DISKPART> $l" }
     try { Invoke-OrclNative (Get-OrclSystemTool 'diskpart.exe') "/s `"$file`"" }
     finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
@@ -1542,6 +1615,7 @@ function Wait-OrclVolume {
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     foreach ($l in $Letters) {
         while (-not (Test-Path -LiteralPath "${l}:\")) {
+            Test-OrclCancel
             if ((Get-Date) -gt $deadline) { throw "Volume ${l}: did not appear after partitioning." }
             Start-Sleep -Milliseconds 500
         }
@@ -1571,6 +1645,7 @@ function Initialize-OrclTargetDisk {
         -RecoveryLetter $Letters[2] -EfiSizeMB $EfiSizeMB -RecoverySizeMB $RecoverySizeMB
     $null = Assert-OrclSafeTarget -DiskNumber $DiskNumber -Fingerprint $Fingerprint -ProtectedPaths $ProtectedPaths -AllowVirtual:$AllowVirtual
     Test-OrclCancel
+    Assert-OrclWriteIdentity $DiskNumber $Fingerprint
     Invoke-OrclDiskpart $script | Out-Null
     Wait-OrclVolume -Letters $Letters
     Update-HostStorageCache -ErrorAction SilentlyContinue
@@ -1641,12 +1716,12 @@ function New-OrclBootStoreManually {
     )
     $w = "${WindowsLetter}:"
     $s = "${SystemLetter}:"
-    $srcEfi = if ($UseBootEx -and (Test-Path -LiteralPath "$w\Windows\Boot\EFI_EX")) { "$w\Windows\Boot\EFI_EX" } else { "$w\Windows\Boot\EFI" }
+    $srcEfi = if ($UseBootEx) { "$w\Windows\Boot\EFI_EX" } else { "$w\Windows\Boot\EFI" }
     if (-not (Test-Path -LiteralPath "$srcEfi\bootmgfw.efi")) { throw "Boot files not found in $srcEfi" }
     $dst = "$s\EFI\Microsoft\Boot"
     New-Item -ItemType Directory -Path $dst -Force | Out-Null
     Write-OrclEvent cmd "Copy-Item '$srcEfi\*' '$dst' -Recurse -Force"
-    Copy-Item -Path "$srcEfi\*" -Destination $dst -Recurse -Force
+    Copy-Item -Path "$srcEfi\*" -Destination $dst -Recurse -Force -ErrorAction Stop
     $fonts = if ($UseBootEx -and (Test-Path -LiteralPath "$w\Windows\Boot\Fonts_EX")) { "$w\Windows\Boot\Fonts_EX" } else { "$w\Windows\Boot\Fonts" }
     if (Test-Path -LiteralPath $fonts) {
         Write-OrclEvent cmd "Copy-Item '$fonts' '$dst\Fonts' -Recurse -Force"
@@ -1716,7 +1791,7 @@ function Set-OrclBootFiles {
     $fallback = Join-Path $fallbackDir $fallbackName
     if (-not (Test-Path -LiteralPath $fallback)) {
         New-Item -ItemType Directory -Path $fallbackDir -Force | Out-Null
-        Copy-Item -LiteralPath $bootmgfw -Destination $fallback -Force
+        Copy-Item -LiteralPath $bootmgfw -Destination $fallback -Force -ErrorAction Stop
         Write-OrclEvent log "Created fallback boot file \EFI\Boot\$fallbackName"
     }
     Write-OrclEvent log "Boot manager architecture: $arch"
@@ -1727,7 +1802,8 @@ function Set-OrclRecovery {
     param(
         [Parameter(Mandatory)][int]$DiskNumber,
         [Parameter(Mandatory)][string]$WindowsLetter,
-        [Parameter(Mandatory)][string]$RecoveryLetter
+        [Parameter(Mandatory)][string]$RecoveryLetter,
+        [Parameter(Mandatory)][string]$Fingerprint
     )
     $winre = "${WindowsLetter}:\Windows\System32\Recovery\Winre.wim"
     $ok = $true
@@ -1735,8 +1811,11 @@ function Set-OrclRecovery {
         $reDir = "${RecoveryLetter}:\Recovery\WindowsRE"
         New-Item -ItemType Directory -Path $reDir -Force | Out-Null
         Write-OrclEvent cmd "Copy-Item '$winre' '$reDir\winre.wim'"
-        Copy-Item -LiteralPath $winre -Destination (Join-Path $reDir 'winre.wim') -Force
+        Copy-Item -LiteralPath $winre -Destination (Join-Path $reDir 'winre.wim') -Force -ErrorAction Stop
         $ok = Test-OrclRecoveryCopy -Source $winre -Destination (Join-Path $reDir 'winre.wim')
+        Assert-OrclWriteIdentity $DiskNumber $Fingerprint
+        $null = Assert-OrclVolumeOwner $DiskNumber $WindowsLetter 3
+        $null = Assert-OrclVolumeOwner $DiskNumber $RecoveryLetter 4
         $r = Invoke-OrclNative (Get-OrclSystemTool 'ReAgentc.exe') "/setreimage /path $reDir /target ${WindowsLetter}:\Windows" -AllowFailure
         if ($r.ExitCode -ne 0) {
             Write-OrclEvent warn 'reagentc could not register WinRE. Windows will still boot; run "reagentc /enable" on the Surface later.'
@@ -1749,6 +1828,7 @@ function Set-OrclRecovery {
     }
 
     # Now that WinRE is in place, turn the partition into a hidden, protected recovery partition.
+    Assert-OrclWriteIdentity $DiskNumber $Fingerprint
     $part = Assert-OrclVolumeOwner $DiskNumber $RecoveryLetter 4
     Write-VolumeCache -DriveLetter $RecoveryLetter -ErrorAction SilentlyContinue
     Invoke-OrclDiskpart (@(
@@ -1766,8 +1846,10 @@ function Dismount-OrclTarget {
     param(
         [Parameter(Mandatory)][int]$DiskNumber,
         [string[]]$Letters,
+        [string]$Fingerprint,
         [switch]$TakeOffline
     )
+    if ($Fingerprint) { Assert-OrclWriteIdentity $DiskNumber $Fingerprint }
     foreach ($l in @($Letters | Where-Object { $_ })) {
         $part = Get-Partition -DriveLetter $l -ErrorAction SilentlyContinue
         if (-not $part -or $part.DiskNumber -ne $DiskNumber) { continue }
@@ -1778,9 +1860,10 @@ function Dismount-OrclTarget {
     if ($TakeOffline) {
         Write-OrclEvent cmd "Set-Disk -Number $DiskNumber -IsOffline `$true"
         try {
+            if ($Fingerprint) { Assert-OrclWriteIdentity $DiskNumber $Fingerprint }
             Set-Disk -Number $DiskNumber -IsOffline $true -ErrorAction Stop
             $state = Get-Disk -Number $DiskNumber -ErrorAction Stop
-            if ($state -and $state.IsOffline) { return $true }
+            if ($state -and $state.IsOffline -and (-not $Fingerprint -or (Get-OrclDiskIdentity $state) -eq $Fingerprint)) { return $true }
             throw 'Windows still reports the disk online.'
         }
         catch { Write-OrclEvent warn "Unable to confirm disk $DiskNumber is offline: $($_.Exception.Message)" }
@@ -1863,11 +1946,13 @@ function Invoke-OrclFlash {
         Test-OrclCancel
 
         . $next 'Applying Windows image'
+        Assert-OrclWriteIdentity $DiskNumber $disk.Fingerprint
         $null = Assert-OrclVolumeOwner $DiskNumber $letters[1] 3
         Install-OrclImage -Source $source -Index $Index -WindowsLetter $letters[1] -LogDir $logDir -Verify:$Verify
         Test-OrclCancel
 
         . $next 'Writing boot files'
+        Assert-OrclWriteIdentity $DiskNumber $disk.Fingerprint
         $null = Assert-OrclVolumeOwner $DiskNumber $letters[0] 1
         $null = Assert-OrclVolumeOwner $DiskNumber $letters[1] 3
         $bootArch = Set-OrclBootFiles -WindowsLetter $letters[1] -SystemLetter $letters[0] -UseBootEx:$UseBootEx
@@ -1876,15 +1961,17 @@ function Invoke-OrclFlash {
         }
 
         . $next 'Setting up Windows Recovery Environment'
+        Assert-OrclWriteIdentity $DiskNumber $disk.Fingerprint
         Test-OrclCancel
         $null = Assert-OrclVolumeOwner $DiskNumber $letters[1] 3
         $null = Assert-OrclVolumeOwner $DiskNumber $letters[2] 4
-        $recoveryOk = Set-OrclRecovery -DiskNumber $DiskNumber -WindowsLetter $letters[1] -RecoveryLetter $letters[2]
+        $recoveryOk = Set-OrclRecovery -DiskNumber $DiskNumber -Fingerprint $disk.Fingerprint -WindowsLetter $letters[1] -RecoveryLetter $letters[2]
 
         . $next 'Finalizing disk'
+        Assert-OrclWriteIdentity $DiskNumber $disk.Fingerprint
         $expectedBoot = if ($image.Architecture -eq 'amd64') { 'x64' } else { $image.Architecture }
         $checks = @(Test-OrclDeployment -DiskNumber $DiskNumber -WindowsLetter $letters[1] -SystemLetter $letters[0] -Architecture $expectedBoot -RecoveryOk:$recoveryOk)
-        $offline = Dismount-OrclTarget -DiskNumber $DiskNumber -Letters $letters -TakeOffline:(-not $KeepOnline)
+        $offline = Dismount-OrclTarget -DiskNumber $DiskNumber -Fingerprint $disk.Fingerprint -Letters $letters -TakeOffline:(-not $KeepOnline)
         $letters = $null
         Write-OrclEvent progress 'Done' -Percent 100
         $reportParams = @{
@@ -1905,12 +1992,13 @@ function Invoke-OrclFlash {
     finally {
         if ($letters) {
             Write-OrclEvent log 'Releasing temporary drive letters after failure.'
-            try { Dismount-OrclTarget -DiskNumber $DiskNumber -Letters $letters } catch { }
+            try { Dismount-OrclTarget -DiskNumber $DiskNumber -Fingerprint $disk.Fingerprint -Letters $letters }
+            catch { Write-OrclEvent warn "Skipped drive-letter cleanup. $($_.Exception.Message)" }
         }
         if (-not $DryRun -and $source -and $source.Extracted) {
             if ($succeeded -and -not $KeepExtracted) {
                 Write-OrclEvent log "Removing extracted files in $($source.ExtractDir)"
-                Remove-Item -LiteralPath $source.ExtractDir -Recurse -Force -ErrorAction SilentlyContinue
+                Remove-OrclExtractedImage $source
             }
             elseif (-not $succeeded) {
                 Write-OrclEvent log "Extracted image kept for retry: $($source.ExtractDir)"

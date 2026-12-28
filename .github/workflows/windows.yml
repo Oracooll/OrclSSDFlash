@@ -1,0 +1,33 @@
+name: Windows build and tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run isolated storage tests
+        run: |
+          if (-not (Get-Module -ListAvailable Pester | Where-Object Version -eq '3.4.0')) {
+            Install-Module Pester -RequiredVersion 3.4.0 -Scope CurrentUser -Force -SkipPublisherCheck
+          }
+          Import-Module Pester -RequiredVersion 3.4.0
+          $result = Invoke-Pester ./tests -PassThru
+          if ($result.FailedCount -or $result.TotalCount -lt 60) { throw 'Regression tests failed' }
+      - name: Build and render demo
+        run: |
+          ./build.ps1
+          ./src/OrclSSDFlash.ps1 -RenderPreview "$PWD/preview.png" -PreviewTheme Dark
+          Copy-Item ../OrclSSDFlash.exe .
+          (Get-FileHash OrclSSDFlash.exe).Hash + '  OrclSSDFlash.exe' | Set-Content SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OrclSSDFlash
+          path: |
+            OrclSSDFlash.exe
+            SHA256SUMS.txt
+            preview.png

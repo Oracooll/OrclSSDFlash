@@ -15,8 +15,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Install a Surface Laptop recovery image directly onto an NVMe SSD")]
 [assembly: AssemblyProduct("OrclSSDFlash")]
 [assembly: AssemblyCopyright("OrclSSDFlash")]
-[assembly: AssemblyVersion("1.9.0.0")]
-[assembly: AssemblyFileVersion("1.9.0.0")]
+[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyFileVersion("2.0.0.0")]
 
 namespace OrclSSDFlash
 {
@@ -92,6 +92,7 @@ namespace OrclSSDFlash
                 rs.Open();
                 rs.SessionStateProxy.SetVariable("OrclModuleText", moduleText);
                 rs.SessionStateProxy.SetVariable("OrclHostedByExe", true);
+                rs.SessionStateProxy.SetVariable("OrclBulgarian", ReadResource("bg-BG.json"));
                 using (PowerShell ps = PowerShell.Create())
                 {
                     ps.Runspace = rs;

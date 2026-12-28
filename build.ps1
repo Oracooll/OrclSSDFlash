@@ -39,6 +39,7 @@ $cscArgs = @(
     '/reference:System.Core.dll',
     "/resource:$(Join-Path $src 'FlashEngine.psm1'),FlashEngine.psm1",
     "/resource:$(Join-Path $src 'OrclSSDFlash.ps1'),OrclSSDFlash.ps1",
+    "/resource:$(Join-Path $src 'Languages\bg-BG.json'),bg-BG.json",
     (Join-Path $src 'Launcher.cs')
 )
 foreach ($file in $extensions) {
