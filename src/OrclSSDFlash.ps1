@@ -13,7 +13,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 
-$AppVersion = '1.6.0'
+$AppVersion = '1.7.0'
 # The exe passes the engine source in $OrclModuleText (nothing is read from disk); when run as a
 # plain script during development the module file next to this script is used.
 $ModuleText = if (Get-Variable -Name OrclModuleText -ValueOnly -ErrorAction SilentlyContinue) { $OrclModuleText }
@@ -159,7 +159,7 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
         </StackPanel>
         <StackPanel Grid.Column="1" Orientation="Horizontal">
           <Button x:Name="Cancel" Content="Cancel" IsEnabled="False"/>
-          <Button x:Name="Flash" Style="{StaticResource Primary}" Content="Erase and Flash SSD" IsEnabled="False"/>
+          <Button x:Name="DryRun" Content="Dry run" ToolTip="Check prerequisites and preview commands without writing to the disk."/><Button x:Name="Flash" Style="{StaticResource Primary}" Content="Erase and Flash SSD" IsEnabled="False"/>
         </StackPanel>
       </Grid>
     </Border>
@@ -263,7 +263,7 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
                 <TextBlock Style="{StaticResource Hint}" Text="600 - 16384" VerticalAlignment="Center" Margin="8,0,0,0"/>
               </StackPanel>
               <CheckBox x:Name="BootEx" Content="Use 2023-signed boot manager (only if the Surface has the Secure Boot 2023 CA / revocation updates applied)"/>
-              <CheckBox x:Name="ShowVirtual" Content="List virtual disks (VHD/VHDX) - for testing"/>
+              <Button x:Name="CreateVhd" Content="Create test VHDX" ToolTip="Attach a new expandable 64 GB virtual disk in your work folder."/><CheckBox x:Name="ShowVirtual" Content="List virtual disks (VHD/VHDX) - for testing"/>
             </StackPanel>
           </Expander>
           <Border Background="{DynamicResource AlertBrush}" BorderBrush="{DynamicResource AlertEdgeBrush}" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,8,0,0">
@@ -581,6 +581,10 @@ function Update-Ui {
 
     $disk = $script:SelectedDisk
     $ui.Diagnostics.IsEnabled = -not $busy -and $disk -and $disk.Eligible
+    $ui.CreateVhd.IsEnabled = -not $busy -and $ui.Expert.IsChecked -and [bool]$ui.WorkDir.Text.Trim()
+    $canPlan = -not $busy -and $disk -and $disk.Eligible -and $script:Prepared -and $ui.Editions.SelectedItem -and (Test-ArchMatch) -and
+        [bool]$ui.WorkDir.Text.Trim() -and ($null -ne (Get-RecoverySize))
+    $ui.DryRun.IsEnabled = $canPlan
     $ui.Confirm.IsEnabled = -not $busy -and $disk -and $disk.Eligible
     if ($disk -and $disk.Eligible) {
         $ui.ConfirmTarget.Text = 'Disk {0} - {1} ({2}, {3}) will be completely erased.' -f $disk.Number, $disk.FriendlyName, $disk.SizeText, $disk.BusType
@@ -592,9 +596,7 @@ function Update-Ui {
     $ui.Theme.IsEnabled = -not $busy
     $ui.Expert.IsEnabled = -not $busy
     $ui.DeviceProfile.IsEnabled = -not $busy
-    $ready = (-not $busy) -and $script:Prepared -and $ui.Editions.SelectedItem -and (Test-ArchMatch) -and $disk -and $disk.Eligible -and
-        ($ui.Confirm.Text.Trim() -ceq 'ERASE') -and ($null -ne (Get-RecoverySize))
-    $ui.Flash.IsEnabled = [bool]$ready
+    $ui.Flash.IsEnabled = $canPlan -and $ui.Confirm.Text.Trim() -ceq 'ERASE'
 }
 
 function Update-Disks {
@@ -679,6 +681,8 @@ function Start-Worker {
                 switch ($Mode) {
                     'prepare' { $result = Initialize-OrclImageSource @Params }
                     'diagnostics' { $result = Get-OrclDiskDiagnostics @Params }
+                    'vhd' { $result = New-OrclTestDisk @Params }
+                    'dry' { $result = Invoke-OrclFlash @Params -DryRun }
                     'flash' { $result = Invoke-OrclFlash @Params }
                 }
             }
@@ -742,6 +746,26 @@ function Complete-Worker {
             Show-Message $text $icon | Out-Null
         }
         Update-Disks
+    }
+    elseif ($mode -in 'dry','vhd') {
+        $ui.Confirm.Text = ''
+        if (-not $outcome.Result -and -not $outcome.Error) {
+            $outcome.Error = 'No result received. Check the log before continuing.'
+        }
+        if ($outcome.Error) {
+            $ui.Status.Text = 'Check failed.'
+            Show-Message $outcome.Error 'Warning' | Out-Null
+        }
+        elseif ($mode -eq 'dry') {
+            $ui.Status.Text = 'Dry run passed. No changes made to the disk.'
+            Show-Message "Dry run - planned commands only`n`n$($outcome.Result)" | Out-Null
+        }
+        else {
+            $ui.ShowVirtual.IsChecked = $true
+            Update-Disks
+            $ui.Status.Text = 'Test VHDX attached.'
+            Show-Message "Test disk attached: $($outcome.Result)`nSelect the new virtual disk manually. Detach it in Disk Management after testing." | Out-Null
+        }
     }
     elseif ($mode -eq 'flash') {
         $ui.Confirm.Text = ''
@@ -1525,6 +1549,7 @@ function Update-ExpertMode {
     $ui.Advanced.Visibility = if ($expert) { 'Visible' } else { 'Collapsed' }
     $ui.Advanced.IsExpanded = $expert
     $ui.Console.IsExpanded = $expert
+    $ui.CreateVhd.IsEnabled = $expert -and -not $script:Busy -and [bool]$ui.WorkDir.Text.Trim()
     if (-not $expert) {
         $ui.BootEx.IsChecked = $false
         $ui.RecoverySize.Text = '1024'
@@ -1681,6 +1706,31 @@ function Start-Prepare {
 $ui.Prepare.Add_Click({ Start-Prepare })
 $ui.FindImage.Add_Click({ Show-Finder })
 
+$ui.CreateVhd.Add_Click({
+        if ($script:Busy -or $RenderPreview) { return }
+        if ((Show-Message "Create and attach a new expandable 64 GB VHDX in the work folder? Keep enough space for the test image." 'Question' 'YesNo') -eq 'Yes') {
+            if ($script:Busy -or -not $ui.CreateVhd.IsEnabled) { return }
+            $ui.Confirm.Text = ''
+            Start-Worker 'vhd' @{ Directory = $ui.WorkDir.Text.Trim() }
+        }
+    })
+$ui.DryRun.Add_Click({
+        if ($script:Busy -or $RenderPreview -or -not $ui.DryRun.IsEnabled) { return }
+        $ui.Confirm.Text = ''
+        Start-Worker 'dry' @{
+            DiskNumber = $script:SelectedDisk.Number
+            DiskFingerprint = $script:SelectedDisk.Fingerprint
+            Prepared = $script:Prepared
+            RequiredArch = Get-RequiredArch
+            Index = $ui.Editions.SelectedItem.Index
+            WorkDir = $ui.WorkDir.Text.Trim()
+            RecoverySizeMB = Get-RecoverySize
+            UseBootEx = [bool]$ui.BootEx.IsChecked
+            Verify = [bool]$ui.Verify.IsChecked
+            KeepExtracted = $true
+            AllowVirtual = [bool]$ui.ShowVirtual.IsChecked
+        }
+    })
 $ui.Flash.Add_Click({
         if ($script:Busy -or -not $ui.Flash.IsEnabled) { return }
         $disk = $script:SelectedDisk
@@ -1694,6 +1744,7 @@ $ui.Flash.Add_Click({
         if ($script:Busy -or -not $ui.Flash.IsEnabled -or $script:SelectedDisk -ne $disk -or $ui.Editions.SelectedItem -ne $img) { return }
         Add-Log ("Flashing disk {0} ({1}) with {2}" -f $disk.Number, $disk.FriendlyName, $img.Label) 'status'
         Start-Worker 'flash' @{
+            RequiredArch = Get-RequiredArch
             Prepared        = $script:Prepared
             DiskNumber      = [int]$disk.Number
             DiskFingerprint = $disk.Fingerprint

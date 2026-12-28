@@ -1,3 +1,7 @@
+## 1.7.0
+
+Validate prerequisites, preview commands and simulate deployment.
+
 ## 1.6.0
 
 Review disk health, connection and sector information before deployment.

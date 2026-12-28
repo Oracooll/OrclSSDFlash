@@ -406,9 +406,13 @@ function Initialize-OrclImageSource {
     }
     elseif ($item.Name -match '\.(wim|esd|swm)$') {
         $sel = if ($item.Extension -ieq '.swm') {
-            $first = Join-Path $item.DirectoryName 'install.swm'
-            if (-not (Test-Path -LiteralPath $first)) { $first = $item.FullName }
-            [pscustomobject]@{ ImageFile = $first; SwmPattern = (Join-Path $item.DirectoryName '*.swm') }
+            $first = $item.FullName
+            if ($item.BaseName -match '^(.*?)(\d+)$') {
+                $base = Join-Path $item.DirectoryName ($Matches[1] + '.swm')
+                if (Test-Path -LiteralPath $base -PathType Leaf) { $first = $base }
+            }
+            $stem = [IO.Path]::GetFileNameWithoutExtension($first)
+            [pscustomobject]@{ ImageFile = $first; SwmPattern = (Join-Path $item.DirectoryName "$stem*.swm") }
         }
         else { [pscustomobject]@{ ImageFile = $item.FullName; SwmPattern = $null } }
     }
@@ -1793,6 +1797,8 @@ function Invoke-OrclFlash {
         [switch]$KeepExtracted,
         [switch]$KeepOnline,
         [switch]$AllowVirtual,
+        [string]$RequiredArch,
+        [switch]$DryRun,
         $Prepared
     )
     Assert-OrclAdmin
@@ -1824,8 +1830,9 @@ function Invoke-OrclFlash {
         if (-not $image) { throw "Image index $Index does not exist." }
         $protectedPaths = @($source.SourcePath, $source.ImageFile, $WorkDir, $env:TEMP)
         $disk = Assert-OrclSafeTarget -DiskNumber $DiskNumber -Fingerprint $DiskFingerprint -ProtectedPaths $protectedPaths -AllowVirtual:$AllowVirtual
-        $required = $image.SizeBytes + ([long]$RecoverySizeMB + 260 + 16) * 1MB + 4GB
-        if ($disk.Size -lt $required) { throw ('Disk {0} is too small: image needs about {1:N0} GB.' -f $DiskNumber, ($required / 1GB)) }
+        $plan = Get-OrclPreflight -Source $source -Image $image -Disk $disk -RequiredArch $RequiredArch -RecoverySizeMB $RecoverySizeMB -UseBootEx:$UseBootEx -Verify:$Verify
+        Test-OrclCancel
+        if ($DryRun) { return $plan }
         if ($disk.Size -lt 60GB) { Write-OrclEvent warn 'Target is under 64 GB; Windows 11 may not have room for updates.' }
         Write-OrclEvent log ('Image : {0}' -f $image.Label)
         Write-OrclEvent log ('Target: disk {0} - {1} {2} ({3}, serial {4})' -f $disk.Number, $disk.FriendlyName, $disk.SizeText, $disk.BusType, $disk.SerialNumber)
@@ -1871,7 +1878,7 @@ function Invoke-OrclFlash {
             Write-OrclEvent log 'Releasing temporary drive letters after failure.'
             try { Dismount-OrclTarget -DiskNumber $DiskNumber -Letters $letters } catch { }
         }
-        if ($source -and $source.Extracted) {
+        if (-not $DryRun -and $source -and $source.Extracted) {
             if ($succeeded -and -not $KeepExtracted) {
                 Write-OrclEvent log "Removing extracted files in $($source.ExtractDir)"
                 Remove-Item -LiteralPath $source.ExtractDir -Recurse -Force -ErrorAction SilentlyContinue
