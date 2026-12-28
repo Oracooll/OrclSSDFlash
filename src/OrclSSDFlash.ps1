@@ -13,7 +13,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 
-$AppVersion = '1.4.0'
+$AppVersion = '1.5.0'
 # The exe passes the engine source in $OrclModuleText (nothing is read from disk); when run as a
 # plain script during development the module file next to this script is used.
 $ModuleText = if (Get-Variable -Name OrclModuleText -ValueOnly -ErrorAction SilentlyContinue) { $OrclModuleText }
@@ -406,6 +406,11 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
           <TextBlock Text="Recovery images on this PC" FontSize="15" FontWeight="SemiBold"/>
         </DockPanel>
         <ProgressBar x:Name="ScanProgress" DockPanel.Dock="Top" Height="3" IsIndeterminate="True" Margin="0,0,0,6" Visibility="Collapsed"/>
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+          <CheckBox x:Name="CompareHashes" DockPanel.Dock="Right" Content="Check duplicates on scan" ToolTip="Read matching files in full. May be slow on network drives."/>
+          <TextBlock Text="Filter" VerticalAlignment="Center" Margin="0,0,6,0"/>
+          <TextBox x:Name="LibraryFilter" AutomationProperties.Name="Filter recovery images" ToolTip="Model, architecture, build, language or file name"/>
+        </DockPanel>
         <ListView x:Name="Results" SelectionMode="Single">
           <ListView.ItemContainerStyle>
             <Style TargetType="ListViewItem">
@@ -420,7 +425,7 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
           </ListView.ItemContainerStyle>
           <ListView.View>
             <GridView>
-              <GridViewColumn Header="Match" Width="95" DisplayMemberBinding="{Binding MatchText}"/>
+              <GridViewColumn Header="Duplicate of" Width="100" DisplayMemberBinding="{Binding DuplicateOf}"/><GridViewColumn Header="Language" Width="78" DisplayMemberBinding="{Binding Language}"/><GridViewColumn Header="Match" Width="95" DisplayMemberBinding="{Binding MatchText}"/>
               <GridViewColumn Header="Name" Width="250" DisplayMemberBinding="{Binding Name}"/>
               <GridViewColumn Header="Model" Width="120" DisplayMemberBinding="{Binding Model}"/>
               <GridViewColumn Header="Arch" Width="55" DisplayMemberBinding="{Binding Architecture}"/>
@@ -1080,7 +1085,8 @@ $script:Finder = $null
 $script:ScanWorker = $null
 $script:LocalImages = @()
 $script:AutoPickOnScan = $false
-$script:MergeScan = $false
+$script:LibraryRoots = @()
+$script:DuplicatesChecked = $false
 
 function Start-Background {
     param([string]$Script, [object[]]$Arguments)
@@ -1128,8 +1134,15 @@ function Update-FinderUi {
     $f.ExpectedHash.IsEnabled = -not $script:MsDownloading
     if (-not $script:MsDownloading) { $f.PauseDownload.Visibility = 'Collapsed' }
     $f.MsCancelDownload.Visibility = if ($script:MsDownloading) { 'Visible' } else { 'Collapsed' }
+    $f.Rescan.IsEnabled = -not $script:ScanWorker
+    $f.CompareHashes.IsEnabled = -not $script:ScanWorker
+    $f.AddFolder.IsEnabled = -not $script:ScanWorker
     $f.ScanProgress.Visibility = if ($script:ScanWorker) { 'Visible' } else { 'Collapsed' }
-    $f.ScanStatus.Text = if ($script:ScanWorker) { 'Searching drives...' } else { '{0} found' -f @($script:LocalImages).Count }
+    $f.ScanStatus.Text = if ($script:ScanWorker) { 'Searching drives...' } else { $usage = Get-OrclLibraryUsage -Items @($script:LocalImages)
+        $summary = '{0} found | {1:N1} GB' -f $usage.Count, ($usage.TotalBytes/1GB)
+        if ($script:DuplicatesChecked) { $summary += ' | {0:N1} GB duplicate' -f ($usage.DuplicateBytes/1GB) }
+        $summary
+    }
     $sel = $f.Results.SelectedItem
     $f.UseSelected.IsEnabled = [bool]($sel -and $sel.Usable) -and -not $script:Busy
 }
@@ -1285,12 +1298,8 @@ function Invoke-DataEvent {
             Stop-Background $script:ScanWorker
             $script:ScanWorker = $null
             $found = @($Evt.Data)
-            if ($script:MergeScan) {
-                $known = @($script:LocalImages | ForEach-Object { $_.Path.ToLower() })
-                $found = @($script:LocalImages) + @($found | Where-Object { $known -notcontains $_.Path.ToLower() })
-            }
             $script:LocalImages = @(Add-MatchInfo $found)
-            if ($script:Finder) { $script:Finder.ui.Results.ItemsSource = $script:LocalImages }
+            if ($script:Finder) { Update-LibraryFilter }
             if ($script:AutoPickOnScan) {
                 $script:AutoPickOnScan = $false
                 $good = @($script:LocalImages | Where-Object { $_.MatchText -eq 'Match' })
@@ -1324,17 +1333,36 @@ function Add-MatchInfo {
     }
 }
 
+function Update-LibraryFilter {
+    if (-not $script:Finder) { return }
+    $controls = $script:Finder.ui
+    $term = $controls.LibraryFilter.Text.Trim()
+    $controls.Results.ItemsSource = @($script:LocalImages | Where-Object {
+        $fields = @($_.Model,$_.Architecture,$_.Build,$_.Language,$_.Name,$_.Path,$_.Kind) -join ' '
+        $fields.IndexOf($term,[StringComparison]::OrdinalIgnoreCase) -ge 0
+    })
+}
+
 function Start-LocalScan {
-    param([object[]]$Roots, [switch]$AutoPick, [switch]$Merge)
+    param([object[]]$Roots, [switch]$AutoPick)
     if ($script:ScanWorker) { return }
     $script:AutoPickOnScan = [bool]$AutoPick
-    $script:MergeScan = [bool]$Merge
-    $script:ScanWorker = Start-Background -Arguments @($ModuleText, $script:Queue, $Roots) -Script {
-        param($ModuleText, $Queue, $Roots)
+    foreach ($root in $Roots) {
+        if (-not ($script:LibraryRoots | Where-Object { $_.Path -eq $root.Path })) { $script:LibraryRoots += $root }
+    }
+    $compare = $script:Finder -and $script:Finder.ui.CompareHashes.IsChecked
+    $script:DuplicatesChecked = [bool]$compare
+    $script:ScanWorker = Start-Background -Arguments @($ModuleText, $script:Queue, $script:LibraryRoots, $compare) -Script {
+        param($ModuleText, $Queue, $Roots, $Compare)
         $res = @()
         try {
             New-Module -Name FlashEngine -ScriptBlock ([scriptblock]::Create($ModuleText)) | Import-Module -Force
-            $res = if ($Roots) { @(Find-OrclRecoveryImage -Roots $Roots) } else { @(Find-OrclRecoveryImage) }
+            $res = @(Get-OrclImageLibrary)
+            if ($Roots) {
+                $res += @(Get-OrclImageLibrary -Roots $Roots)
+                $res = @($res | Sort-Object -Property Path -Unique)
+            }
+            if ($Compare) { Set-OrclLibraryDuplicates -Items $res }
         }
         catch { $Queue.Enqueue([pscustomobject]@{ Kind = 'warn'; Message = "Image search failed: $($_.Exception.Message)"; Percent = -1; Data = $null }) }
         $Queue.Enqueue([pscustomobject]@{ Kind = 'data'; Message = 'local-scan'; Percent = -1; Data = $res })
@@ -1417,11 +1445,14 @@ function Show-Finder {
     $f.AddFolder.Add_Click({
             $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
             $dlg.Description = 'Search this folder (and 4 levels below) for recovery images'
-            if ($dlg.ShowDialog() -eq 'OK') { Start-LocalScan -Roots @([pscustomobject]@{ Path = $dlg.SelectedPath; Depth = 4 }) -Merge }
+            if ($dlg.ShowDialog() -eq 'OK') { Start-LocalScan -Roots @([pscustomobject]@{ Path = $dlg.SelectedPath; Depth = 4 }) }
         })
     $f.CloseFinder.Add_Click({ $script:Finder.Window.Close() })
 
-    $f.Results.ItemsSource = @(Add-MatchInfo $script:LocalImages)
+    $script:LocalImages = @(Add-MatchInfo $script:LocalImages)
+    $f.CompareHashes.IsChecked = $script:DuplicatesChecked
+    $f.LibraryFilter.Add_TextChanged({ Update-LibraryFilter })
+    Update-LibraryFilter
     if (-not $script:LocalImages -and -not $script:ScanWorker) { Start-LocalScan }
     if ($script:MsState) { Update-MsState $script:MsState }
     if ($script:MsDownloading -and $script:TransferEvent) { Invoke-DataEvent $script:TransferEvent }

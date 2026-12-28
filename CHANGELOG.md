@@ -1,3 +1,7 @@
+## 1.5.0
+
+Index local and network images, filter results and manage extracted files.
+
 ## 1.4.0
 
 Improve download handling, archive validation and browser fallback.
