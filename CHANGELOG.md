@@ -1,3 +1,7 @@
+## 1.9.0
+
+Add deployment history, profile management, diagnostics and offline servicing tools.
+
 ## 1.8.0
 
 Check the deployed system, boot files and recovery configuration and generate a deployment report.

@@ -13,7 +13,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 
-$AppVersion = '1.8.0'
+$AppVersion = '1.9.0'
 # The exe passes the engine source in $OrclModuleText (nothing is read from disk); when run as a
 # plain script during development the module file next to this script is used.
 $ModuleText = if (Get-Variable -Name OrclModuleText -ValueOnly -ErrorAction SilentlyContinue) { $OrclModuleText }
@@ -263,6 +263,7 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
                 <TextBlock Style="{StaticResource Hint}" Text="600 - 16384" VerticalAlignment="Center" Margin="8,0,0,0"/>
               </StackPanel>
               <CheckBox x:Name="BootEx" Content="Use 2023-signed boot manager (only if the Surface has the Secure Boot 2023 CA / revocation updates applied)"/>
+              <Button x:Name="ServiceCenter" Content="Service center" Margin="0,3" ToolTip="Deployment profiles, offline tools and history"/>
               <Button x:Name="CreateVhd" Content="Create test VHDX" ToolTip="Attach a new expandable 64 GB virtual disk in your work folder."/><CheckBox x:Name="ShowVirtual" Content="List virtual disks (VHD/VHDX) - for testing"/>
             </StackPanel>
           </Expander>
@@ -584,6 +585,7 @@ function Update-Ui {
     $ui.CreateVhd.IsEnabled = -not $busy -and $ui.Expert.IsChecked -and [bool]$ui.WorkDir.Text.Trim()
     $canPlan = -not $busy -and $disk -and $disk.Eligible -and $script:Prepared -and $ui.Editions.SelectedItem -and (Test-ArchMatch) -and
         [bool]$ui.WorkDir.Text.Trim() -and ($null -ne (Get-RecoverySize))
+    $ui.ServiceCenter.IsEnabled = -not $busy
     $ui.DryRun.IsEnabled = $canPlan
     $ui.Confirm.IsEnabled = -not $busy -and $disk -and $disk.Eligible
     if ($disk -and $disk.Eligible) {
@@ -680,6 +682,7 @@ function Start-Worker {
                 Set-OrclHost -Sink $Queue -Control $Sync -LogFile $LogFile
                 switch ($Mode) {
                     'prepare' { $result = Initialize-OrclImageSource @Params }
+                    'service' { $result = Invoke-OrclService @Params }
                     'diagnostics' { $result = Get-OrclDiskDiagnostics @Params }
                     'vhd' { $result = New-OrclTestDisk @Params }
                     'dry' { $result = Invoke-OrclFlash @Params -DryRun }
@@ -726,6 +729,12 @@ function Complete-Worker {
             $ui.Progress.Value = 0
             if ($outcome.Error -ne 'Cancelled.') { Show-Message "Could not load the image:`n`n$($outcome.Error)" 'Error' | Out-Null }
         }
+    }
+    elseif ($mode -eq 'service') {
+        $ui.Status.Text = if ($outcome.Error) { 'Service operation stopped.' } else { 'Service operation complete.' }
+        if ($outcome.Error) { Show-Message $outcome.Error 'Warning' | Out-Null }
+        else { Show-Message ([string]$outcome.Result) | Out-Null }
+        Update-Disks
     }
     elseif ($mode -eq 'diagnostics') {
         if ($outcome.Error -or -not $outcome.Result) {
@@ -1116,7 +1125,7 @@ function Save-Settings {
         $script:Settings.RecoverySize = $ui.RecoverySize.Text.Trim()
         $dir = Split-Path -Parent $script:SettingsPath
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-        $script:Settings | ConvertTo-Json | Set-Content -LiteralPath $script:SettingsPath -Encoding UTF8
+        $script:Settings | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:SettingsPath -Encoding UTF8
     }
     catch { }
 }
@@ -1712,6 +1721,136 @@ function Start-Prepare {
 $ui.Prepare.Add_Click({ Start-Prepare })
 $ui.FindImage.Add_Click({ Show-Finder })
 
+function Show-ServiceCenter {
+    if ($script:Busy -or $RenderPreview) { return }
+    [xml]$markup = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Service center"
+        Background="{DynamicResource CanvasBrush}" Foreground="{DynamicResource InkBrush}" Width="770" Height="525" MinWidth="610" MinHeight="410" WindowStartupLocation="CenterOwner">
+  <DockPanel Margin="18">
+    <StackPanel DockPanel.Dock="Top">
+      <TextBlock Text="Deployment profiles" FontSize="17" FontWeight="SemiBold"/>
+      <WrapPanel Margin="0,8,0,10">
+        <ComboBox x:Name="Profiles" Width="220" IsEditable="True" ToolTip="Enter a profile name"/>
+        <Button x:Name="Save" Content="Save current settings" Margin="8,0" Padding="10,5"/>
+        <Button x:Name="Load" Content="Apply profile" Padding="10,5"/>
+      </WrapPanel>
+      <TextBlock x:Name="Target" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap"/>
+      <WrapPanel x:Name="Tools" Margin="0,8,0,14">
+        <Button Tag="Inspect" Content="Inspect" Padding="10,6"/>
+        <Button Tag="ExportDrivers" Content="Export drivers" Margin="8,0" Padding="10,6"/>
+        <Button Tag="RepairBoot" Content="Repair boot files" Padding="10,6"/>
+        <Button Tag="RepairRecovery" Content="Repair WinRE" Margin="8,0" Padding="10,6"/>
+      </WrapPanel>
+      <TextBlock Text="Deployment history" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,8"/>
+    </StackPanel>
+    <WrapPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+      <Button x:Name="HistoryExport" Content="Export history" Padding="10,6"/>
+      <Button x:Name="SupportExport" Content="Save diagnostic ZIP" Margin="10,0" Padding="10,6"/>
+      <Button x:Name="Reports" Content="Open reports folder" Padding="10,6"/>
+      <Button Content="Close" Margin="10,0" IsCancel="True" Padding="10,6"/>
+    </WrapPanel>
+    <ListView x:Name="History"><ListView.View><GridView>
+      <GridViewColumn Header="Date (UTC)" Width="190" DisplayMemberBinding="{Binding Timestamp}"/>
+      <GridViewColumn Header="Disk" Width="50" DisplayMemberBinding="{Binding DiskNumber}"/>
+      <GridViewColumn Header="Status" Width="85" DisplayMemberBinding="{Binding Status}"/>
+      <GridViewColumn Header="Image" Width="330" DisplayMemberBinding="{Binding Image}"/>
+    </GridView></ListView.View></ListView>
+  </DockPanel>
+</Window>
+'@
+    $dialog = [Windows.Markup.XamlReader]::Load([Xml.XmlNodeReader]::new($markup))
+    Set-ThemeBrushes $dialog
+    $dialog.Owner = $window
+    $dialog.MaxHeight = [Windows.SystemParameters]::WorkArea.Height
+    $disk = $script:SelectedDisk
+    $tools = $dialog.FindName('Tools')
+    $tools.IsEnabled = $disk -and $disk.Eligible
+    $dialog.FindName('Target').Text = if ($tools.IsEnabled) { "Disk $($disk.Number) | $($disk.FriendlyName) | $($disk.SerialNumber)" } else { 'Select a disk in the main window to use offline tools.' }
+    $dialog.FindName('History').ItemsSource = @(Get-OrclHistory)
+    $profiles = $dialog.FindName('Profiles')
+    $profiles.ItemsSource = @($script:Settings.Profiles | Where-Object { $_ } | ForEach-Object Name)
+    $dialog.FindName('Save').Add_Click({
+        $name = $profiles.Text.Trim()
+        if ($name.Length -lt 1 -or $name.Length -gt 48) { [void][Windows.MessageBox]::Show($dialog,'Enter a name of 1 to 48 characters.'); return }
+        if ($null -eq (Get-RecoverySize)) {
+            [void][Windows.MessageBox]::Show($dialog,'Enter a valid recovery partition size before saving.')
+            return
+        }
+        $profile = [pscustomobject]@{
+            BootEx=[bool]$ui.BootEx.IsChecked
+            Name=$name; Device=$ui.DeviceProfile.SelectedItem.Content; Image=$ui.ImagePath.Text
+            Verify=$ui.Verify.IsChecked; RecoverySize=(Get-RecoverySize); Offline=$ui.TakeOffline.IsChecked
+        }
+        $script:Settings.Profiles = @($script:Settings.Profiles | Where-Object { $_ -and $_.Name -ne $name }) + @($profile)
+        Save-Settings
+        $profiles.ItemsSource = @($script:Settings.Profiles | ForEach-Object Name)
+        $profiles.SelectedItem = $name
+    })
+    $dialog.FindName('Load').Add_Click({
+        if ($script:Busy) { $dialog.Close(); return }
+        $profile = $script:Settings.Profiles | Where-Object Name -eq $profiles.Text | Select-Object -First 1
+        if (-not $profile) { return }
+        $model = $ui.DeviceProfile.Items | Where-Object Content -eq $profile.Device | Select-Object -First 1
+        if (-not $model) { [void][Windows.MessageBox]::Show($dialog,'The saved device profile is unavailable.'); return }
+        $ui.DeviceProfile.SelectedItem = $model
+        $ui.BootEx.IsChecked = [bool]$profile.BootEx
+        $ui.Verify.IsChecked = [bool]$profile.Verify
+        $ui.TakeOffline.IsChecked = [bool]$profile.Offline
+        $ui.RecoverySize.Text = [string]$profile.RecoverySize
+        $ui.ImagePath.Text = [string]$profile.Image
+        $ui.Confirm.Clear()
+        Update-Disks
+        $dialog.Close()
+    })
+    $dialog.FindName('Reports').Add_Click({
+        $path = Join-Path (Get-OrclAppDataDir) 'reports'
+        [void][IO.Directory]::CreateDirectory($path)
+        Start-Process explorer.exe -ArgumentList ('"{0}"' -f $path)
+    })
+    foreach ($button in $tools.Children) {
+        $button.Add_Click({
+            param($sender,$eventArgs)
+            if ($script:Busy -or $script:SelectedDisk -ne $disk) { $dialog.Close(); return }
+            $params = @{ Action=$sender.Tag; DiskNumber=$disk.Number; Fingerprint=$disk.Fingerprint; ProtectedPaths=@(Get-ProtectedPaths) }
+            if ($sender.Tag -eq 'ExportDrivers') {
+                $folder = New-Object Windows.Forms.FolderBrowserDialog
+                try {
+                    if ($folder.ShowDialog() -ne 'OK') { return }
+                    $params.Destination = $folder.SelectedPath
+                }
+                finally { $folder.Dispose() }
+            }
+            if ($sender.Tag -like 'Repair*') {
+                $question = "$($sender.Content) will modify disk $($disk.Number), $($disk.FriendlyName), serial $($disk.SerialNumber). Continue?"
+                if ([Windows.MessageBox]::Show($dialog,$question,'Confirm repair','YesNo','Warning','No') -ne 'Yes') { return }
+            }
+            if ($script:Busy -or $script:SelectedDisk -ne $disk) { $dialog.Close(); return }
+            if ($script:Busy -or $script:SelectedDisk -ne $disk) { $dialog.Close(); return }
+            $dialog.Close()
+            $ui.Confirm.Clear()
+            Start-Worker 'service' $params
+        })
+    }
+    foreach ($name in 'HistoryExport','SupportExport') {
+        $dialog.FindName($name).Add_Click({
+            param($sender,$eventArgs)
+            $save = New-Object Microsoft.Win32.SaveFileDialog
+            $history = $sender.Name -eq 'HistoryExport'
+            $save.Filter = if ($history) { 'CSV|*.csv|JSON|*.json|HTML|*.html' } else { 'Diagnostic archive|*.zip' }
+            if (-not $save.ShowDialog($dialog)) { return }
+            try {
+                if ($history) { Export-OrclHistory -Path $save.FileName | Out-Null }
+                else { Export-OrclDiagnostics -Path $save.FileName | Out-Null }
+                [void][Windows.MessageBox]::Show($dialog,"Saved $($save.FileName)")
+            }
+            catch { [void][Windows.MessageBox]::Show($dialog,$_.Exception.Message) }
+        })
+    }
+    [void]$dialog.ShowDialog()
+}
+
+$ui.ServiceCenter.Add_Click({ Show-ServiceCenter })
 $ui.CreateVhd.Add_Click({
         if ($script:Busy -or $RenderPreview) { return }
         if ((Show-Message "Create and attach a new expandable 64 GB VHDX in the work folder? Keep enough space for the test image." 'Question' 'YesNo') -eq 'Yes') {
