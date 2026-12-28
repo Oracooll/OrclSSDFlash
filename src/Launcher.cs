@@ -15,8 +15,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Install a Surface Laptop recovery image directly onto an NVMe SSD")]
 [assembly: AssemblyProduct("OrclSSDFlash")]
 [assembly: AssemblyCopyright("OrclSSDFlash")]
-[assembly: AssemblyVersion("1.5.0.0")]
-[assembly: AssemblyFileVersion("1.5.0.0")]
+[assembly: AssemblyVersion("1.6.0.0")]
+[assembly: AssemblyFileVersion("1.6.0.0")]
 
 namespace OrclSSDFlash
 {

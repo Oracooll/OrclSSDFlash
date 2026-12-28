@@ -1,3 +1,7 @@
+## 1.6.0
+
+Review disk health, connection and sector information before deployment.
+
 ## 1.5.0
 
 Index local and network images, filter results and manage extracted files.

@@ -13,7 +13,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
 
-$AppVersion = '1.5.0'
+$AppVersion = '1.6.0'
 # The exe passes the engine source in $OrclModuleText (nothing is read from disk); when run as a
 # plain script during development the module file next to this script is used.
 $ModuleText = if (Get-Variable -Name OrclModuleText -ValueOnly -ErrorAction SilentlyContinue) { $OrclModuleText }
@@ -227,6 +227,7 @@ if (-not $RenderPreview -and -not (Test-OrclAdmin)) {
       <Border Grid.Row="1" Style="{StaticResource Card}">
         <StackPanel>
           <DockPanel Margin="0,0,0,10">
+            <Button x:Name="Diagnostics" DockPanel.Dock="Right" Content="Health" ToolTip="Check reported health and optionally read three samples from the selected SSD." IsEnabled="False"/>
             <Button x:Name="Refresh" DockPanel.Dock="Right" Content="Refresh"/>
             <WrapPanel x:Name="LayoutLegend" DockPanel.Dock="Right" VerticalAlignment="Center" Margin="0,0,12,0"/>
             <StackPanel Orientation="Horizontal">
@@ -579,6 +580,7 @@ function Update-Ui {
     $ui.Cancel.IsEnabled = $busy -and -not $script:Sync.Cancel
 
     $disk = $script:SelectedDisk
+    $ui.Diagnostics.IsEnabled = -not $busy -and $disk -and $disk.Eligible
     $ui.Confirm.IsEnabled = -not $busy -and $disk -and $disk.Eligible
     if ($disk -and $disk.Eligible) {
         $ui.ConfirmTarget.Text = 'Disk {0} - {1} ({2}, {3}) will be completely erased.' -f $disk.Number, $disk.FriendlyName, $disk.SizeText, $disk.BusType
@@ -676,6 +678,7 @@ function Start-Worker {
                 Set-OrclHost -Sink $Queue -Control $Sync -LogFile $LogFile
                 switch ($Mode) {
                     'prepare' { $result = Initialize-OrclImageSource @Params }
+                    'diagnostics' { $result = Get-OrclDiskDiagnostics @Params }
                     'flash' { $result = Invoke-OrclFlash @Params }
                 }
             }
@@ -719,6 +722,26 @@ function Complete-Worker {
             $ui.Progress.Value = 0
             if ($outcome.Error -ne 'Cancelled.') { Show-Message "Could not load the image:`n`n$($outcome.Error)" 'Error' | Out-Null }
         }
+    }
+    elseif ($mode -eq 'diagnostics') {
+        if ($outcome.Error -or -not $outcome.Result) {
+            $ui.Status.Text = if ($outcome.Error -eq 'Cancelled.') { 'Health check cancelled.' } else { 'Health check failed.' }
+            if ($outcome.Error -ne 'Cancelled.') {
+                Show-Message "Health check failed.`n`n$($outcome.Error)" 'Warning' | Out-Null
+            }
+        }
+        else {
+            $report = $outcome.Result
+            $text = $report.Text
+            $icon = 'Information'
+            if ($report.Warnings.Count) {
+                $icon = 'Warning'
+                $text = ($report.Warnings -join "`n") + "`n`n" + $text
+            }
+            $ui.Status.Text = 'Health check finished.'
+            Show-Message $text $icon | Out-Null
+        }
+        Update-Disks
     }
     elseif ($mode -eq 'flash') {
         $ui.Confirm.Text = ''
@@ -1618,6 +1641,20 @@ $ui.DeviceProfile.Add_SelectionChanged({
 
 $ui.Confirm.Add_TextChanged({ Update-Ui })
 $ui.RecoverySize.Add_TextChanged({ $ui.Confirm.Text = ''; Update-Ui; Update-LayoutPreview })
+$ui.Diagnostics.Add_Click({
+        $disk = $script:SelectedDisk
+        if ($script:Busy -or -not $disk -or -not $disk.Eligible) { return }
+        $prompt = "Check disk $($disk.Number) - $($disk.FriendlyName) ($($disk.SizeText)).`n`nInclude a short read-only test?`nYes - read three 1 MiB samples and show health counters.`nNo - show health counters only."
+        $choice = [Windows.MessageBox]::Show($window, $prompt, 'SSD health', 'YesNoCancel', 'Question', 'No')
+        if ($choice -eq 'Cancel' -or $script:Busy -or $script:SelectedDisk -ne $disk) { return }
+        $ui.Confirm.Text = ''
+        $ui.Status.Text = 'Reading drive health...'
+        Start-Worker 'diagnostics' @{
+            DiskNumber = [int]$disk.Number
+            DiskFingerprint = $disk.Fingerprint
+            SampleRead = ($choice -eq 'Yes')
+        }
+    })
 $ui.Refresh.Add_Click({ Update-Disks })
 $ui.ShowVirtual.Add_Click({ Update-Disks })
 
@@ -1672,7 +1709,7 @@ $ui.Flash.Add_Click({
     })
 
 $ui.Cancel.Add_Click({
-        $text = if ($script:Mode -eq 'flash') { "Stop flashing now?`n`nThe SSD will be left incomplete and must be flashed again." } else { 'Stop loading the image?' }
+        $text = if ($script:Mode -eq 'flash') { "Stop flashing now?`n`nThe SSD will be left incomplete and must be flashed again." } else { 'Stop the current operation?' }
         if ((Show-Message $text 'Question' 'YesNo') -eq 'Yes') {
             $script:Sync.Cancel = $true
             $ui.Status.Text = 'Cancelling...'
@@ -1705,7 +1742,7 @@ $ui.Help.Add_Click({
 $window.Add_Closing({
         param($sender, $e)
         if ($script:Busy) {
-            $text = if ($script:Mode -eq 'flash') { "Flashing is in progress. Cancel it and exit?`n`nThe SSD will be left incomplete." } else { 'Loading is in progress. Cancel it and exit?' }
+            $text = if ($script:Mode -eq 'flash') { "Flashing is in progress. Cancel it and exit?`n`nThe SSD will be left incomplete." } else { 'An operation is in progress. Cancel it and exit?' }
             $e.Cancel = $true
             if ((Show-Message $text 'Warning' 'YesNo') -eq 'Yes') {
                 $script:Sync.Cancel = $true
